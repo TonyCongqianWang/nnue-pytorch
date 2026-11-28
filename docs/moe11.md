@@ -9,9 +9,8 @@
 The trainer default advanced to `3f95157` after the brief was written. The new
 base changes training defaults. The architecture, data transport, loss and
 serialization were audited on the fetched versions. Each repository uses a
-dedicated `codex/moe11` worktree. The nettest recipe pins trainer
-`a628d359d31f393bdb28262cb4f2f94d4333fb1c` and engine
-`4890ab51e5fdd59ecaa148c7108a7f90df666a85` from the TonyCongqianWang forks.
+dedicated `codex/moe11` worktree. The nettest recipe pins the trainer and engine
+commits from the TonyCongqianWang forks.
 
 ## Architecture and gradient contract
 
@@ -46,24 +45,32 @@ derivative on the challenger logit is
 ```
 
 The primary logit receives the opposite derivative. `alpha` scales the pair
-surrogate. `L_main` trains the FT, shared FC0 factorizer and primary expert.
-`L_route` trains the router. DDP receives both predictions and the selected
-live score pair from its wrapped forward. Loss normalization follows master's
-per-rank reduction and DDP gradient averaging.
+surrogate. A separate z-loss acts on the full row of raw router logits. For
+each position, subtract the mean logit, compute the log-sum-exp, square it,
+and subtract the constant `log(64)^2` so a uniform row has zero z-loss.
+Centering makes the penalty sensitive to growth in relative logits even when
+the router can shift the whole row. The mean z-loss has weight `0.0001` in the
+training objective. Setting `alpha=0` switches off the pair preference
+gradient while keeping the z-loss at its configured weight.
+
+`L_main` trains the FT, shared FC0 factorizer and primary expert. The pair
+surrogate and z-loss train the router. DDP receives both predictions, the
+selected live score pair and the z-loss from its wrapped forward. Loss
+normalization follows master's per-rank reduction and DDP gradient averaging.
 
 ## Dispatch and export
 
 Four detached quantile sweeps solve one bias per training batch, using rank-zero
 gather and broadcast for DDP. The controller uses the active MoE10 recipe's
 EMA-ranked power target (exponent 0.465838), strength 0.30, maximum recovery
-strength 0.95, and smoothing 0.01. The bias span is capped at 4.0. New models
-cap each centered live logit row's span at 2.0 with a positive rescale. The cap
-preserves raw top-1 preferences, gives the controller room to correct them, and
-bounds every biased pair gap by 6.0 at the default bias limit. Older checkpoints
-retain their original unbounded scoring for inference and export.
-The selected score pair uses that exact solved bias. The persistent inference
-bias moves 10% toward the solved bias. The bias-corrected traffic EMA uses
-decay 0.90 and the global actual primary share. Both biases are centered, including at restore.
+strength 0.95, and smoothing 0.01. Fresh runs disable both hard span caps with
+`--moe11-score-range 0` and `--moe11-bias-span 0`. Hard dispatch and the Soft2
+pair probabilities use the same raw logits plus the solved bias. The
+persistent inference bias moves 10% toward the solved bias. The bias-corrected
+traffic EMA uses decay 0.90 and the global actual primary share. Both biases
+are centered, including at restore. Older checkpoints restore the score
+transform they were saved with, the historical 4.0 bias span cap, and zero
+z-loss when those newer settings are absent.
 Real primary and probe counts are kept separately. The optional
 `--moe11-dispatch=persistent` ablation uses the pre-update persistent bias
 for the primary and pair probabilities. It still solves the batch and updates
@@ -191,8 +198,8 @@ validation at the final step, or evaluates up to eight validation batches
 per rank for a final sample if needed. Unavailable validation cells are
 left blank.
 
-The nettest branch `codex/moe11-diagnostic` runs the first 50 epochs of the
-full recipe's schedule. It publishes the four small files alongside the net
+The original nettest branch `codex/moe11` runs a fresh 50-epoch stage using the
+opening of the full recipe's schedule. It publishes the four small files alongside the net
 and prints their download links. Attempts that return control to nettest
 can publish reports already written even if training is incomplete.
 
@@ -203,8 +210,11 @@ epoch 10 to 10.65 at epoch 50, and pair saturation grew from 16.3% to 82.1%.
 A local stress replay used the downloaded assignments and biases, plus
 constructed logits because checkpoint router scores were unavailable. It
 reproduced all nine starved experts with the old controller and recovered all
-nine with the bounded scores and restored controller. A fresh 50-epoch run
-is needed to measure the longer training dynamics.
+nine with the restored controller and temporary score cap. That cap could
+pin the Soft2 margin, so the fresh recipe uses the restored controller and a
+z-loss with both hard caps disabled. Validation logs the raw logit span,
+persistent bias span, pair saturation, and raw and weighted z-loss. A fresh
+50-epoch run is needed to measure the longer training dynamics.
 
 ## Reproduce the checks
 

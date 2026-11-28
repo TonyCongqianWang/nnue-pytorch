@@ -109,6 +109,8 @@ class RoutingDiagnostics:
             for name in (
                 "main_loss",
                 "pair_saturation",
+                "raw_logit_span",
+                "router_z_loss",
                 "challenger_win_rate",
                 "positive_regret",
                 "heldout_route_churn",

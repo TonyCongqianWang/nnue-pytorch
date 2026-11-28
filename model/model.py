@@ -56,6 +56,8 @@ class NNUEModel(nn.Module):
                 self.feature_hash,
                 dispatch_policy=config.moe11_dispatch,
                 score_range=config.moe11_score_range,
+                bias_span=config.moe11_bias_span,
+                z_loss_weight=config.moe11_z_loss_weight,
             )
             if config.moe11
             else None

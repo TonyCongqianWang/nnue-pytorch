@@ -94,8 +94,9 @@ def solve_biases(
         cutoff = (top[:, 0] + top[:, 1]) * 0.5
         biases = -column_quantiles(scores - cutoff[:, None], 1 - target)
         biases = biases - biases.mean()
-        span = biases.max() - biases.min()
-        biases = biases * (max_range / span.clamp_min(1e-12)).clamp(max=1)
+        if max_range:
+            span = biases.max() - biases.min()
+            biases = biases * (max_range / span.clamp_min(1e-12)).clamp(max=1)
     return torch.stack((biases, initial, target))
 
 
@@ -105,7 +106,9 @@ _compiled_solve = torch.compile(solve_biases, fullgraph=True)
 
 @torch.compiler.disable
 @torch.no_grad()
-def gather_and_solve(scores, biases, rank_target, ema, strength, max_strength):
+def gather_and_solve(
+    scores, biases, rank_target, ema, strength, max_strength, max_range
+):
     """Equal local batches, as provided by the training pipeline; no host copies."""
     scores = scores.detach().float().contiguous()
     distributed = dist.is_available() and dist.is_initialized()
@@ -131,7 +134,7 @@ def gather_and_solve(scores, biases, rank_target, ema, strength, max_strength):
             strength,
             max_strength,
             0.01,
-            4.0,
+            max_range,
         )
     else:
         result = scores.new_empty((3, experts))

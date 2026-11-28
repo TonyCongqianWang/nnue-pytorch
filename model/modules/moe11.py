@@ -1,5 +1,6 @@
 """One full-context router for MOE11's 64 complete dense stacks."""
 
+import math
 from typing import NamedTuple
 
 import torch
@@ -53,12 +54,22 @@ def limit_score_range(logits: Tensor, maximum: float) -> Tensor:
     return logits * (maximum / span.clamp_min(maximum))
 
 
+def router_z_loss(logits: Tensor) -> Tensor:
+    centered = logits - logits.mean(dim=-1, keepdim=True)
+    z = centered.logsumexp(dim=-1)
+    floor = math.log(logits.shape[-1])
+    # Remove the constant value at uniform logits for reporting clarity.
+    return ((z - floor) * (z + floor)).mean()
+
+
 class RoutePair(NamedTuple):
     primary: Tensor
     challenger: Tensor
     scores: Tensor
     forced: Tensor
     disagreement: Tensor
+    z_loss: Tensor
+    raw_logit_span: Tensor
 
 
 class JointRouter(nn.Module):
@@ -70,13 +81,17 @@ class JointRouter(nn.Module):
         feature_hash: int,
         *,
         dispatch_policy: str = "batch",
-        score_range: float = 2.0,
+        score_range: float = 0.0,
+        bias_span: float = 0.0,
+        z_loss_weight: float = 1e-4,
     ):
         super().__init__()
         self.exploration = exploration
         self.balance = balance
         self.dispatch_policy = dispatch_policy
         self.score_range = score_range
+        self.bias_span = bias_span
+        self.z_loss_weight = z_loss_weight
         self.seed = seed
         self.feature_hash = feature_hash
         self.probe_step = 0
@@ -119,6 +134,9 @@ class JointRouter(nn.Module):
         if not hasattr(self, "score_range"):
             self.score_range = 0.0
             self._init_controller_diagnostics()
+        if not hasattr(self, "bias_span"):
+            self.bias_span = 4.0
+            self.z_loss_weight = 0.0
 
     def get_extra_state(self):
         return {
@@ -127,6 +145,8 @@ class JointRouter(nn.Module):
             "seed": self.seed,
             "probe_step": self.probe_step,
             "score_range": self.score_range,
+            "bias_span": self.bias_span,
+            "z_loss_weight": self.z_loss_weight,
         }
 
     def set_extra_state(self, state):
@@ -135,6 +155,8 @@ class JointRouter(nn.Module):
         self.seed = state["seed"]
         self.probe_step = state["probe_step"]
         self.score_range = state.get("score_range", 0.0)
+        self.bias_span = state.get("bias_span", 4.0)
+        self.z_loss_weight = state.get("z_loss_weight", 0.0)
 
     def _load_from_state_dict(self, *args, **kwargs):
         super()._load_from_state_dict(*args, **kwargs)
@@ -142,7 +164,7 @@ class JointRouter(nn.Module):
             self.bias.copy_(center(self.bias))
             self.last_dispatch_bias.copy_(center(self.last_dispatch_bias))
 
-    def forward(self, context_id: Tensor) -> Tensor:
+    def raw_logits(self, context_id: Tensor) -> Tensor:
         material, geometry = (
             context_id // (KING_STATES * WING_STATES),
             context_id % (KING_STATES * WING_STATES),
@@ -154,10 +176,15 @@ class JointRouter(nn.Module):
         for field, ids in zip(self.fields[1:], inputs[1:]):
             hidden = hidden + field(ids).float()
         linear, interaction = hidden.chunk(2, dim=-1)
-        logits = linear + interaction.relu()
+        return linear + interaction.relu()
+
+    def dispatch_logits(self, logits: Tensor) -> Tensor:
         if not self.score_range:
             return logits
         return limit_score_range(logits, self.score_range)
+
+    def forward(self, context_id: Tensor) -> Tensor:
+        return self.dispatch_logits(self.raw_logits(context_id))
 
     def inference_ids(self, context_id: Tensor) -> Tensor:
         return (self(context_id) + center(self.bias.detach())).argmax(dim=-1)
@@ -174,6 +201,7 @@ class JointRouter(nn.Module):
             self.traffic_ema,
             BALANCE_STRENGTH,
             BALANCE_MAX_STRENGTH,
+            self.bias_span,
         )
         if record:
             self.last_baseline_traffic.copy_(baseline)
@@ -241,10 +269,21 @@ class JointRouter(nn.Module):
         )
 
     def pair(self, context_id: Tensor, training: bool) -> RoutePair:
-        logits = self(context_id)
+        raw = self.raw_logits(context_id)
+        logits = self.dispatch_logits(raw)
         ids, dispatch, forced, disagreement = self.select(logits.detach(), training)
         selected_scores = logits.gather(1, ids) + dispatch[ids]
-        return RoutePair(ids[:, 0], ids[:, 1], selected_scores, forced, disagreement)
+        detached = raw.detach()
+        span = (detached.amax(dim=-1) - detached.amin(dim=-1)).mean()
+        return RoutePair(
+            ids[:, 0],
+            ids[:, 1],
+            selected_scores,
+            forced,
+            disagreement,
+            router_z_loss(raw),
+            span,
+        )
 
     @torch.no_grad()
     def lookup_table(self, chunk_size: int = 8192) -> Tensor:

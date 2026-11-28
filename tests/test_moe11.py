@@ -54,7 +54,7 @@ def test_balance_recovers_starved_experts_when_logits_fit_controller_range():
     winner = active[torch.randint(len(active), (len(scores),), generator=generator)]
     scores.scatter_(1, winner[:, None], 10)
     router = JointRouter(0.05, True, 11, 0xAB005CEF)
-    bounded = limit_score_range(scores, router.score_range)
+    bounded = limit_score_range(scores, 2.0)
     assert torch.equal(bounded.argmax(1), scores.argmax(1))
     assert (bounded.amax(1) - bounded.amin(1)).max().item() <= 2.000001
 
@@ -84,14 +84,81 @@ def test_balance_recovers_starved_experts_when_logits_fit_controller_range():
     assert (dispatch.topk(2).values.softmax(1).prod(1) >= 1e-3).all()
 
 
+def test_centered_z_loss_penalizes_logit_growth_in_both_directions():
+    from model.modules.moe11 import router_z_loss
+
+    direction = torch.linspace(-1, 1, EXPERTS, dtype=torch.double)
+    scale = torch.tensor(8.0, requires_grad=True, dtype=torch.double)
+    logits = (scale * direction)[None, :]
+    loss = router_z_loss(logits)
+    torch.testing.assert_close(loss, router_z_loss(logits + 50))
+    torch.testing.assert_close(loss, router_z_loss(-logits))
+    assert router_z_loss(torch.zeros_like(logits)).abs() < 1e-12
+    assert torch.autograd.grad(loss, scale)[0] > 0
+    assert loss > router_z_loss(logits / 2)
+
+
+def test_soft2_with_z_loss_learns_to_overcome_a_bias_gap_above_two():
+    router = JointRouter(0.0, False, 11, 0xAB005CEF)
+    context = torch.zeros(1, dtype=torch.long)
+    with torch.no_grad():
+        for parameter in router.parameters():
+            parameter.zero_()
+        router.bias.fill_(-4.0)
+        router.bias[:2] = torch.tensor([1.4, -1.4])
+    assert not router.score_range and not router.bias_span
+    assert router.inference_ids(context).item() == 0
+    optimizer = torch.optim.SGD(router.parameters(), lr=16)
+    # This advantage is on the scale of the measured validation pair regret.
+    costs = torch.full((EXPERTS, 1), 0.005)
+    costs[1] = 0.0044
+    for _ in range(400):
+        pair = router.pair(context, training=False)
+        loss, _ = soft2_route_loss(
+            pair.scores,
+            costs[pair.primary],
+            costs[pair.challenger],
+            torch.ones(1, 1),
+            1.0,
+        )
+        optimizer.zero_grad()
+        (loss + router.z_loss_weight * pair.z_loss).backward()
+        optimizer.step()
+    assert router.inference_ids(context).item() == 1
+
+
+def test_uncapped_bias_recovers_large_score_offsets_without_drift():
+    from model.modules.moe11_balance import assignment_counts, solve_biases
+
+    router = JointRouter(0.0, True, 11, 0xAB005CEF)
+    generator = torch.Generator().manual_seed(1)
+    # Repeated rows stress ties and a global expert offset larger than the former cap.
+    logits = torch.randn(1024, EXPERTS, generator=generator).repeat_interleave(4, dim=0)
+    logits += torch.linspace(-12, 12, EXPERTS)
+    args = (router.rank_target, router.traffic_ema, 0.30, 0.95, 0.01)
+    clipped = solve_biases(logits, router.bias, *args, 4.0)[0]
+    assert (clipped.max() - clipped.min()).item() <= 4.000001
+    for _ in range(30):
+        solved = solve_biases(logits, router.bias, *args, router.bias_span)[0]
+        router.bias.lerp_(solved, 0.1)
+    assert torch.isfinite(solved).all()
+    assert 20 < (solver_span := solved.max() - solved.min()) < 30, solver_span
+    assert (assignment_counts(logits, solved) > 0).all()
+
+
 def test_legacy_checkpoint_retains_unbounded_inference_scoring():
     router = JointRouter(0.05, True, 11, 0xAB005CEF, score_range=0)
     checkpoint = router.state_dict()
-    checkpoint["_extra_state"].pop("score_range")
+    for key in ("score_range", "bias_span", "z_loss_weight"):
+        checkpoint["_extra_state"].pop(key)
     restored = JointRouter(0.05, True, 11, 0xAB005CEF)
     restored.load_state_dict(checkpoint)
     contexts = torch.arange(111)
-    assert restored.score_range == 0
+    assert (restored.score_range, restored.bias_span, restored.z_loss_weight) == (
+        0,
+        4,
+        0,
+    )
     torch.testing.assert_close(restored(contexts), router(contexts), atol=0, rtol=0)
 
 
@@ -340,7 +407,11 @@ def test_full_probe_reference_coverage_and_gradient_isolation(qat):
     )
     assert any(g is not None and g.count_nonzero() for g in route_grads[: len(router)])
     assert all(g is None for g in route_grads[len(router) :])
-    torch.testing.assert_close(aux, route)
+    z_loss = prediction.route.z_loss
+    z_grads = torch.autograd.grad(z_loss, (*router, *dense_ft), allow_unused=True)
+    assert any(g is not None and g.count_nonzero() for g in z_grads[: len(router)])
+    assert all(g is None for g in z_grads[len(router) :])
+    torch.testing.assert_close(aux, route + model.router.z_loss_weight * z_loss)
 
 
 # Reference from the pinned trainer default.

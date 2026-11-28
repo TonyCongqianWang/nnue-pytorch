@@ -614,7 +614,13 @@ class NNUE(nn.Module):
             metrics["dispatch_export_disagreement"] = (
                 prediction.route.disagreement.float().mean()
             )
-            return main, main + mc.moe11_alpha * route, metrics
+            z_loss = prediction.route.z_loss
+            weighted_z_loss = self.model.router.z_loss_weight * z_loss
+            metrics["router_z_loss"] = z_loss.detach()
+            metrics["weighted_router_z_loss"] = weighted_z_loss.detach()
+            metrics["raw_logit_span"] = prediction.route.raw_logit_span
+            total = main + mc.moe11_alpha * route + weighted_z_loss
+            return main, total, metrics
 
         main = self._sf_loss_fn(
             scorenet, score, outcome, self.config.loss_params, actual_lambda

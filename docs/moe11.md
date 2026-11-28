@@ -54,12 +54,16 @@ per-rank reduction and DDP gradient averaging.
 ## Dispatch and export
 
 Four detached quantile sweeps solve one bias per training batch, using rank-zero
-gather and broadcast for DDP. The requested traffic moves toward uniform from
-the batch assignments, with base strength 0.25 and recovery up to 0.75 from
-EMA traffic. The score span of the solved correction is capped at 4.0.
+gather and broadcast for DDP. The controller uses the active MoE10 recipe's
+EMA-ranked power target (exponent 0.465838), strength 0.30, maximum recovery
+strength 0.95, and smoothing 0.01. The bias span is capped at 4.0. New models
+cap each centered live logit row's span at 2.0 with a positive rescale. The cap
+preserves raw top-1 preferences, gives the controller room to correct them, and
+bounds every biased pair gap by 6.0 at the default bias limit. Older checkpoints
+retain their original unbounded scoring for inference and export.
 The selected score pair uses that exact solved bias. The persistent inference
-bias moves 10% toward the solved bias, and the traffic EMA moves 1% toward the
-global actual primary share. Both biases are centered, including at restore.
+bias moves 10% toward the solved bias. The bias-corrected traffic EMA uses
+decay 0.90 and the global actual primary share. Both biases are centered, including at restore.
 Real primary and probe counts are kept separately. The optional
 `--moe11-dispatch=persistent` ablation uses the pre-update persistent bias
 for the primary and pair probabilities. It still solves the batch and updates
@@ -172,22 +176,35 @@ exposure is the change in real training counts since the previous validation
 or checkpoint restore. The controller's EMA is retained as a separate column
 in the final table.
 
-The stage run directory contains three small files. `routing-history.csv`
+The stage run directory contains four small files. `routing-history.csv`
 records one row per validation step with traffic health, pair and regret
 signals, and the latest training router gradient, learning rate, and lambda
 when available. `routing-settings.json` records the training configuration
 and effective runtime. `final-routing.csv` gives one row per expert with
 training primary and probe counts, recent exposure, validation traffic and
 weighted positive regret conditional on primary dispatch, persistent bias,
-and frozen LUT coverage. The trainer prints the final table once. It reuses
+and frozen LUT coverage. `routing-profile.txt` is the MoE10-style table in
+validation order, with LUT, validation and recent training shares and the
+LUT-weighted material and wing profile. The expert ID is the ID in the
+engine network. The trainer prints this profile once. It reuses
 validation at the final step, or evaluates up to eight validation batches
 per rank for a final sample if needed. Unavailable validation cells are
 left blank.
 
 The nettest branch `codex/moe11-diagnostic` runs the first 50 epochs of the
-full recipe's schedule. It publishes the three small files alongside the net
+full recipe's schedule. It publishes the four small files alongside the net
 and prints their download links. Attempts that return control to nettest
 can publish reports already written even if training is incomplete.
+
+The original 50-epoch diagnostic had nine experts with zero recent training
+traffic, zero validation traffic, and zero LUT coverage. Its persistent bias
+span was 4.0 by epoch 50. The validation mean pair margin grew from 5.02 at
+epoch 10 to 10.65 at epoch 50, and pair saturation grew from 16.3% to 82.1%.
+A local stress replay used the downloaded assignments and biases, plus
+constructed logits because checkpoint router scores were unavailable. It
+reproduced all nine starved experts with the old controller and recovered all
+nine with the bounded scores and restored controller. A fresh 50-epoch run
+is needed to measure the longer training dynamics.
 
 ## Reproduce the checks
 

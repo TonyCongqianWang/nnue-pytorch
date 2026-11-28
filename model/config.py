@@ -23,6 +23,8 @@ class ModelConfig(LayerStacksConfig):
     """Probability of probing a uniformly selected non-primary expert."""
     moe11_dispatch: Literal["batch", "persistent"] = "batch"
     """Use the batch solve for dispatch, or use the persistent bias with next-batch updates."""
+    moe11_score_range: float = 2.0
+    """Maximum per-position logit span. Zero preserves legacy checkpoint scoring."""
     moe11_balance: bool = True
     """Solve a detached dispatch bias on each training batch."""
     moe11_probe_seed: int = 11
@@ -33,6 +35,8 @@ class ModelConfig(LayerStacksConfig):
     def __post_init__(self):
         if not self.moe11:
             return
+        if not math.isfinite(self.moe11_score_range) or self.moe11_score_range < 0:
+            raise ValueError("MOE11 score range must be finite and nonnegative")
         if self.moe11_dispatch not in ("batch", "persistent"):
             raise ValueError("MOE11 dispatch policy must be batch or persistent")
         if self.ls_remap_data or self.ls_remap_table:

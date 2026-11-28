@@ -37,6 +37,64 @@ def make_batch(n=19, seed=7):
     return us, 1 - us, white, black, outcome, score, context
 
 
+def test_balance_recovers_starved_experts_when_logits_fit_controller_range():
+    from model.modules.moe11 import (
+        BALANCE_MAX_STRENGTH,
+        BALANCE_STRENGTH,
+        TRAFFIC_DECAY,
+        limit_score_range,
+    )
+    from model.modules.moe11_balance import assignment_counts, solve_biases
+
+    generator = torch.Generator().manual_seed(43)
+    dead = torch.tensor([4, 16, 22, 25, 28, 30, 31, 39, 41])
+    active = torch.tensor([i for i in range(EXPERTS) if i not in dead])
+    scores = torch.randn(4096, EXPERTS, generator=generator)
+    scores[:, dead] -= 12
+    winner = active[torch.randint(len(active), (len(scores),), generator=generator)]
+    scores.scatter_(1, winner[:, None], 10)
+    router = JointRouter(0.05, True, 11, 0xAB005CEF)
+    bounded = limit_score_range(scores, router.score_range)
+    assert torch.equal(bounded.argmax(1), scores.argmax(1))
+    assert (bounded.amax(1) - bounded.amin(1)).max().item() <= 2.000001
+
+    def replay(logits, target, strength, max_strength, traffic_gain):
+        ema = torch.zeros(EXPERTS)
+        ema[active] = 1 / len(active)
+        bias = torch.zeros(EXPERTS)
+        for _ in range(12):
+            solved, _, _ = solve_biases(
+                logits, bias, target, ema, strength, max_strength, 0.01, 4.0
+            )
+            counts = assignment_counts(logits, solved)
+            ema.lerp_(counts / len(logits), traffic_gain)
+            bias.lerp_(solved, 0.1)
+        return counts, logits + solved
+
+    old, _ = replay(scores, router.uniform, 0.25, 0.75, 0.01)
+    new, dispatch = replay(
+        bounded,
+        router.rank_target,
+        BALANCE_STRENGTH,
+        BALANCE_MAX_STRENGTH,
+        1 - TRAFFIC_DECAY,
+    )
+    assert not old[dead].any()
+    assert (new > 0).all()
+    assert (dispatch.topk(2).values.softmax(1).prod(1) >= 1e-3).all()
+
+
+def test_legacy_checkpoint_retains_unbounded_inference_scoring():
+    router = JointRouter(0.05, True, 11, 0xAB005CEF, score_range=0)
+    checkpoint = router.state_dict()
+    checkpoint["_extra_state"].pop("score_range")
+    restored = JointRouter(0.05, True, 11, 0xAB005CEF)
+    restored.load_state_dict(checkpoint)
+    contexts = torch.arange(111)
+    assert restored.score_range == 0
+    torch.testing.assert_close(restored(contexts), router(contexts), atol=0, rtol=0)
+
+
 def test_pair_gradient_finite_difference_order_gauge_temperature_and_alpha():
     costs_a = torch.tensor([[16.0], [2.0]], dtype=torch.double, requires_grad=True)
     costs_b = torch.tensor([[1.0], [2.0]], dtype=torch.double, requires_grad=True)
@@ -386,7 +444,7 @@ def test_pair_uses_batch_solve_snapshot_and_eval_uses_persistent_bias(monkeypatc
     bias = torch.linspace(-1, 1, EXPERTS)
     solves = []
 
-    def solve(scores):
+    def solve(scores, *, record=False):
         solves.append(scores)
         assert not scores.requires_grad
         return bias
@@ -419,7 +477,7 @@ def test_persistent_dispatch_applies_solve_to_next_batch(monkeypatch):
     logits = router(ids).detach()
     start_bias = router.bias.clone()
     solved = torch.linspace(-1, 1, EXPERTS)
-    monkeypatch.setattr(router, "batch_bias", lambda _: solved)
+    monkeypatch.setattr(router, "batch_bias", lambda _, **kwargs: solved)
     route = router.pair(ids, True)
     expected = (logits + start_bias).argsort(dim=1, descending=True, stable=True)[:, :2]
     assert torch.equal(torch.stack(route[:2], dim=1), expected)

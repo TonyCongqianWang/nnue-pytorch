@@ -15,6 +15,10 @@ WING_STATES = 5
 CONTEXTS = MATERIAL_STATES**2 * KING_STATES * WING_STATES
 SCHEMA_HASH = 0x4D4F453B
 LOADER_KEY = "moe11"
+BALANCE_POWER = 0.4658379531227075
+BALANCE_STRENGTH = 0.30
+BALANCE_MAX_STRENGTH = 0.95
+TRAFFIC_DECAY = 0.90
 
 
 def relative_pawns(total: int, pawns: int) -> int:
@@ -42,6 +46,13 @@ def center(bias: Tensor) -> Tensor:
     return bias - bias.mean()
 
 
+def limit_score_range(logits: Tensor, maximum: float) -> Tensor:
+    # Positive row-wise rescaling preserves raw top-1 preferences.
+    logits = logits - logits.mean(dim=1, keepdim=True)
+    span = logits.amax(dim=1, keepdim=True) - logits.amin(dim=1, keepdim=True)
+    return logits * (maximum / span.clamp_min(maximum))
+
+
 class RoutePair(NamedTuple):
     primary: Tensor
     challenger: Tensor
@@ -59,11 +70,13 @@ class JointRouter(nn.Module):
         feature_hash: int,
         *,
         dispatch_policy: str = "batch",
+        score_range: float = 2.0,
     ):
         super().__init__()
         self.exploration = exploration
         self.balance = balance
         self.dispatch_policy = dispatch_policy
+        self.score_range = score_range
         self.seed = seed
         self.feature_hash = feature_hash
         self.probe_step = 0
@@ -82,9 +95,30 @@ class JointRouter(nn.Module):
         self.register_buffer(
             "uniform", torch.full((EXPERTS,), 1 / EXPERTS), persistent=False
         )
+        self._init_controller_diagnostics()
         self.register_buffer("traffic_ema", self.uniform.clone())
         self.register_buffer("primary_counts", torch.zeros(EXPERTS, dtype=torch.int64))
         self.register_buffer("probe_counts", torch.zeros_like(self.primary_counts))
+
+    def _init_controller_diagnostics(self):
+        target = (
+            torch.arange(1, EXPERTS + 1, device=self.uniform.device)
+            .float()
+            .pow(-BALANCE_POWER)
+        )
+        self.register_buffer("rank_target", target / target.sum(), persistent=False)
+        for name in (
+            "last_baseline_traffic",
+            "last_requested_traffic",
+            "last_actual_traffic",
+        ):
+            self.register_buffer(name, self.uniform.clone(), persistent=False)
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if not hasattr(self, "score_range"):
+            self.score_range = 0.0
+            self._init_controller_diagnostics()
 
     def get_extra_state(self):
         return {
@@ -92,6 +126,7 @@ class JointRouter(nn.Module):
             "feature_hash": self.feature_hash,
             "seed": self.seed,
             "probe_step": self.probe_step,
+            "score_range": self.score_range,
         }
 
     def set_extra_state(self, state):
@@ -99,6 +134,7 @@ class JointRouter(nn.Module):
             raise ValueError("MOE11 checkpoint routing or feature schema mismatch")
         self.seed = state["seed"]
         self.probe_step = state["probe_step"]
+        self.score_range = state.get("score_range", 0.0)
 
     def _load_from_state_dict(self, *args, **kwargs):
         super()._load_from_state_dict(*args, **kwargs)
@@ -118,25 +154,41 @@ class JointRouter(nn.Module):
         for field, ids in zip(self.fields[1:], inputs[1:]):
             hidden = hidden + field(ids).float()
         linear, interaction = hidden.chunk(2, dim=-1)
-        return linear + interaction.relu()
+        logits = linear + interaction.relu()
+        if not self.score_range:
+            return logits
+        return limit_score_range(logits, self.score_range)
 
     def inference_ids(self, context_id: Tensor) -> Tensor:
         return (self(context_id) + center(self.bias.detach())).argmax(dim=-1)
 
     @torch.no_grad()
-    def batch_bias(self, logits: Tensor) -> Tensor:
+    def batch_bias(self, logits: Tensor, *, record: bool = False) -> Tensor:
         persistent = center(self.bias)
         if not self.balance:
             return persistent
-        return center(
-            gather_and_solve(logits, persistent, self.uniform, self.traffic_ema)
+        solved, baseline, target = gather_and_solve(
+            logits,
+            persistent,
+            self.rank_target,
+            self.traffic_ema,
+            BALANCE_STRENGTH,
+            BALANCE_MAX_STRENGTH,
         )
+        if record:
+            self.last_baseline_traffic.copy_(baseline)
+            self.last_requested_traffic.copy_(target)
+        return center(solved)
 
     @torch.compiler.disable
     @torch.no_grad()
     def select(self, logits: Tensor, training: bool):
         persistent = center(self.bias)
-        solved = self.batch_bias(logits) if training and self.balance else persistent
+        solved = (
+            self.batch_bias(logits, record=True)
+            if training and self.balance
+            else persistent
+        )
         dispatch = solved if self.dispatch_policy == "batch" else persistent
 
         scores = logits + dispatch
@@ -166,7 +218,12 @@ class JointRouter(nn.Module):
                 dist.all_reduce(counts)
             self.primary_counts.add_(counts[0])
             self.probe_counts.add_(counts[1])
-            self.traffic_ema.lerp_(counts[0].float() / counts[0].sum(), 0.01)
+            traffic = counts[0].float() / counts[0].sum()
+            self.last_actual_traffic.copy_(traffic)
+            # Bias correction gives the first observed batch full weight.
+            step = self.probe_step + 1
+            gain = (1 - TRAFFIC_DECAY) / (1 - TRAFFIC_DECAY**step)
+            self.traffic_ema.lerp_(traffic, gain)
             self.last_dispatch_bias.copy_(dispatch)
             self.bias.copy_(center(persistent.lerp(solved, 0.1)))
             self.probe_step += 1

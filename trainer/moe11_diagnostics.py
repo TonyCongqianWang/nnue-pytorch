@@ -8,6 +8,8 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from model.utils.moe11_profile import routing_profile
+
 
 def traffic_health(values):
     total = sum(values)
@@ -120,6 +122,25 @@ class RoutingDiagnostics:
             )
         if signal:
             print(f"[MOE11 validation signal] {', '.join(signal)}", flush=True)
+        solver_metrics = {}
+        if self.router.balance and self.router.probe_step:
+            target = self.router.last_requested_traffic
+            before = (self.router.last_baseline_traffic - target).abs().sum()
+            actual = (self.router.last_actual_traffic - target).abs().sum()
+            span = self.router.bias.max() - self.router.bias.min()
+            l1_before, l1_actual, bias_span = torch.stack(
+                (before, actual, span)
+            ).tolist()
+            solver_metrics = {
+                "balance_l1_baseline": l1_before,
+                "balance_l1_actual": l1_actual,
+                "persistent_bias_span": bias_span,
+            }
+            print(
+                f"[MOE11 controller] target L1 baseline={l1_before:.4f} "
+                f"actual={l1_actual:.4f} persistent_span={bias_span:.4f}",
+                flush=True,
+            )
         row = {
             "epoch": epoch,
             "step": step,
@@ -129,6 +150,7 @@ class RoutingDiagnostics:
             "search_tree_positions": sum(tree),
             "train_window_start_step": window_start,
             "train_window_positions": sum(recent),
+            **solver_metrics,
             **{f"val_{k}": v for k, v in val_health.items()},
             **{f"recent_train_{k}": v for k, v in recent_health.items()},
             **{f"val_{k}": v for k, v in metrics.items()},
@@ -159,9 +181,9 @@ class RoutingDiagnostics:
         challenger = self.router.probe_counts.tolist()
         ema = self.router.traffic_ema.tolist()
         bias = self.router.bias.tolist()
-        lut = self.router.lookup_table()
+        lut = self.router.lookup_table().cpu()
         # Count on the host once instead of contending on 64 CUDA bins.
-        lut_counts = lut.cpu().long().bincount(minlength=len(primary)).tolist()
+        lut_counts = lut.long().bincount(minlength=len(primary)).tolist()
 
         validation = self.latest is not None and self.latest[0] == step
         scope = self.latest[1] if validation else "unavailable"
@@ -182,9 +204,6 @@ class RoutingDiagnostics:
         path = self.directory / "final-routing.csv"
         print(
             f"[MOE11 final routing] epoch={epoch} step={step} scope={scope} n={val_total:,}"
-        )
-        print(
-            " ID   Train primary  Recent %    Train probe     Val primary     Game     Tree   Val %   LUT %       Bias    Val regret"
         )
         rows = []
         for expert, count in enumerate(primary):
@@ -221,17 +240,12 @@ class RoutingDiagnostics:
                     else None,
                 )
             rows.append(row)
-            recent_text = f"{recent_share[expert]:8.2%}" if recent_total else "       -"
-            val_share = row["val_primary_share"]
-            share = f"{val_share:7.2%}" if val_share is not None else "      -"
-            regret = row["val_positive_regret"]
-            regret_text = f"{regret:12.4g}" if regret is not None else "           -"
-            print(
-                f"{expert:3d} {count:15,d} {recent_text} {challenger[expert]:14,d} "
-                f"{row['val_primary_count'] if validation else '-':>15} "
-                f"{row['val_game_count'] if validation else '-':>8} "
-                f"{row['val_search_tree_count'] if validation else '-':>8} "
-                f"{share} {row['lut_context_share']:7.2%} {bias[expert]:10.5f} {regret_text}"
-            )
+        profile = routing_profile(
+            lut.numpy(), [row["val_primary_count"] or 0 for row in rows], recent
+        )
+        pending = self.directory / "routing-profile.tmp"
+        pending.write_text(profile + "\n")
+        pending.replace(self.directory / "routing-profile.txt")
+        print(profile, flush=True)
         write_csv(path, list(rows[0]), rows)
         print(f"[MOE11 final routing] {path}", flush=True)

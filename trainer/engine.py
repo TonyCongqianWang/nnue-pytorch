@@ -10,12 +10,15 @@ import inspect
 import os
 from collections import deque
 from collections.abc import Iterable
+from itertools import islice
 from typing import Any
 
 import torch
 import torch.distributed as dist
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
+
+from .moe11_diagnostics import RoutingDiagnostics
 
 
 def init_distributed(
@@ -178,6 +181,15 @@ class SimpleTrainer:
                 kwargs["output_device"] = self.local_rank
             self._ddp_model = DDP(inner_model, **kwargs)
 
+        router = getattr(
+            getattr(_unwrap_module(self.model), "model", None), "router", None
+        )
+        self.routing_diagnostics = (
+            RoutingDiagnostics(router, self.default_root_dir, rank, world_size)
+            if router is not None
+            else None
+        )
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
@@ -276,6 +288,8 @@ class SimpleTrainer:
         unwrapped.load_state_dict(checkpoint["state_dict"])
         self.current_epoch = checkpoint.get("epoch", 0)
         self.global_step = checkpoint.get("global_step", 0)
+        if self.routing_diagnostics is not None:
+            self.routing_diagnostics.reset_training_window(self.global_step)
 
         # Restore scheduler states if they were saved.
         scheduler_states = checkpoint.get("lr_schedulers", [])
@@ -359,8 +373,12 @@ class SimpleTrainer:
                     dist.all_reduce(stats, op=dist.ReduceOp.SUM)
                     stats /= self.world_size
                 if self.rank == 0:
+                    self.routing_diagnostics.train_metrics = dict(
+                        zip(names, stats.tolist())
+                    )
                     route_logs = {
-                        f"moe11/train/{k}": v for k, v in zip(names, stats.tolist())
+                        f"moe11/train/{k}": v
+                        for k, v in self.routing_diagnostics.train_metrics.items()
                     }
                     for label, counts in (
                         ("primary", router.primary_counts),
@@ -406,6 +424,12 @@ class SimpleTrainer:
                     group["lr"] for group in self.optimizer.param_groups
                 ) / len(self.optimizer.param_groups)
                 self.callback_metrics["lambda"] = current_lambda
+                if self.routing_diagnostics is not None:
+                    self.routing_diagnostics.train_metrics.update(
+                        step=self.global_step,
+                        learning_rate=self.callback_metrics["lr"],
+                        lambda_mean=current_lambda,
+                    )
                 self._log_metrics(
                     {
                         key: self.callback_metrics[key]
@@ -436,13 +460,34 @@ class SimpleTrainer:
     # ------------------------------------------------------------------
     # Validation loop
     # ------------------------------------------------------------------
-    def validate(self, val_loader):
+    def finish_routing_diagnostics(self, val_loader=None):
+        routing = self.routing_diagnostics
+        if routing is None:
+            return
+        if val_loader is not None and (
+            routing.latest is None or routing.latest[0] != self.global_step
+        ):
+            self.validate(val_loader, max_batches=8, routing_scope="final_sample")
+        routing.finish(self.current_epoch + 1, self.global_step)
+
+    def validate(self, val_loader, *, max_batches=None, routing_scope="scheduled"):
         if val_loader is None:
             return
 
         self.num_val_batches = (
             len(val_loader) if hasattr(val_loader, "__len__") else None
         )
+
+        if max_batches is not None:
+            self.num_val_batches = (
+                min(self.num_val_batches, max_batches)
+                if self.num_val_batches is not None
+                else max_batches
+            )
+            val_loader = islice(val_loader, max_batches)
+        routing = self.routing_diagnostics
+        if routing is not None:
+            routing.start_validation()
 
         self._call_callbacks("on_validation_start", self)
         self.model.eval()
@@ -477,6 +522,8 @@ class SimpleTrainer:
                     val_loss if total_val_loss is None else (total_val_loss + val_loss)
                 )
                 num_val_batches += 1
+                if routing is not None:
+                    routing.observe_validation(outputs["routing_traffic"])
                 for key, value in outputs.get("routing", {}).items():
                     route_sums[key] = route_sums.get(key, 0) + value
                     route_counts[key] = route_counts.get(key, 0) + 1
@@ -503,18 +550,23 @@ class SimpleTrainer:
             mean_tensor /= self.world_size
             mean_val_loss = mean_tensor.item()
 
+        route_metrics = {}
         if route_sums:
             keys = sorted(route_sums)
             sums = torch.stack([route_sums[k] for k in keys])
             if self.world_size > 1:
                 dist.all_reduce(sums, op=dist.ReduceOp.SUM)
                 sums /= self.world_size
+            route_metrics = {
+                k: value / route_counts[k] for k, value in zip(keys, sums.tolist())
+            }
             self._log_metrics(
-                {
-                    f"moe11/val/{k}": value / route_counts[k]
-                    for k, value in zip(keys, sums.tolist())
-                },
+                {f"moe11/val/{k}": v for k, v in route_metrics.items()},
                 step=self.global_step,
+            )
+        if routing is not None:
+            routing.end_validation(
+                self.current_epoch + 1, self.global_step, routing_scope, route_metrics
             )
 
         self.callback_metrics["val_loss_epoch"] = mean_val_loss

@@ -5,6 +5,7 @@ from torchmetrics import MeanMetric, MetricCollection
 from .config import NNUEConfig
 from .lambda_utils import LambdaController
 from .model import CandidatePredictions, NNUEModel
+from .modules.moe11 import EXPERTS
 
 
 def _get_parameters(
@@ -114,6 +115,7 @@ def calculate_moe11_losses(
     loss_params,
     actual_lambda,
     temperature,
+    validation_primary=None,
 ):
     target, weights = sf_loss_targets(
         score.float(), outcome.float(), loss_params, actual_lambda
@@ -146,6 +148,13 @@ def calculate_moe11_losses(
             .float()
             .mean(),
         }
+        if validation_primary is not None:
+            positive_regret = weights * advantage.clamp_min(0)
+            # Sum weighted regret and its denominator by frozen primary.
+            values = torch.cat((positive_regret, weights), dim=1).T
+            metrics["expert_regret"] = values.new_zeros((2, EXPERTS)).scatter_add_(
+                1, validation_primary.expand(2, -1), values
+            )
     return main, route, metrics
 
 
@@ -465,12 +474,27 @@ class NNUE(nn.Module):
     def val_step(self, batch, current_epoch, global_step):
         _ = current_epoch
         predictions = self.predict_batch(batch, global_step)
-        main, _, metrics = self.compute_losses(predictions, batch, global_step)
+        main, _, metrics = self.compute_losses(
+            predictions, batch, global_step, validation=True
+        )
         self.loss_metrics["val_loss_epoch"].update(main)
+        outputs = {"val_loss": main, "routing": metrics}
+        if isinstance(predictions, CandidatePredictions):
+            primary = predictions.route.primary
+            game_or_tree = primary + (batch[4].flatten() > 1).long() * EXPERTS
+            counts = primary.new_zeros(3 * EXPERTS)
+            indices = torch.cat(
+                (game_or_tree, predictions.route.challenger + 2 * EXPERTS)
+            )
+            counts.scatter_add_(0, indices, torch.ones_like(indices))
+            outputs["routing_traffic"] = (
+                counts.view(3, EXPERTS),
+                metrics.pop("expert_regret"),
+            )
         if metrics and self._check_routing_sample:
             self._check_routing_sample = False
             metrics.update(self.routing_sample_metrics(batch, global_step))
-        return {"val_loss": main, "routing": metrics}
+        return outputs
 
     @torch.no_grad()
     def routing_sample_metrics(self, batch, current_step):
@@ -553,7 +577,7 @@ class NNUE(nn.Module):
         main, total, _ = self.compute_losses(scorenet, batch, current_step)
         return total if self.training else main
 
-    def compute_losses(self, prediction, batch, current_step):
+    def compute_losses(self, prediction, batch, current_step, *, validation=False):
         _, _, _, _, outcome, score, _ = batch
         pair = isinstance(prediction, CandidatePredictions)
         scale = self.model.quantization.nnue2score
@@ -584,6 +608,7 @@ class NNUE(nn.Module):
                 self.config.loss_params,
                 actual_lambda,
                 mc.moe11_temperature,
+                prediction.route.primary if validation else None,
             )
             metrics["controller_forced"] = prediction.route.forced.float().mean()
             metrics["dispatch_export_disagreement"] = (

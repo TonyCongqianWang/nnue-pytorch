@@ -3,6 +3,7 @@ import random
 import signal
 import sys
 import warnings
+from dataclasses import asdict
 
 import numpy as np
 import torch
@@ -462,6 +463,18 @@ def main():
     if args.resume_from_checkpoint:
         trainer.load_checkpoint(args.resume_from_checkpoint)
 
+    if trainer.routing_diagnostics is not None:
+        trainer.routing_diagnostics.write_settings(
+            {
+                "training_config": asdict(args),
+                "world_size": world_size,
+                "device": str(device),
+                "effective_matmul_precision": torch.get_float32_matmul_precision(),
+                "local_batch_size": per_gpu_batch_size,
+                "router_at_start_or_resume": nnue.model.router.get_extra_state(),
+            }
+        )
+
     # stop cleanly on SIGTERM: save the checkpoint immediately and exit
     def _handle_sigterm(signum, frame):
         print(
@@ -484,10 +497,13 @@ def main():
         nnue.eval()
         swa_callback.swap_weights(nnue, to_eval=True)
         if val is not None:
-            trainer.validate(val)
+            trainer.validate(val, routing_scope="swa")
         else:
-            trainer.validate(train)
+            trainer.validate(train, routing_scope="swa_training_data")
+        trainer.finish_routing_diagnostics()
         swa_callback.swap_weights(nnue, to_eval=False)
+    elif not aborted_due_to_nan:
+        trainer.finish_routing_diagnostics(val)
 
     if rank == 0:
         last_savepath = os.path.join(tb_logger.log_dir, "checkpoints", "last.ckpt")

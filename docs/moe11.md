@@ -10,7 +10,7 @@ The trainer default advanced to `3f95157` after the brief was written. The new
 base changes training defaults. The architecture, data transport, loss and
 serialization were audited on the fetched versions. Each repository uses a
 dedicated `codex/moe11` worktree. The nettest recipe pins trainer
-`a5b7889b2aa49989cedc5e89f3f9ceff559311d6` and engine
+`a628d359d31f393bdb28262cb4f2f94d4333fb1c` and engine
 `4890ab51e5fdd59ecaa148c7108a7f90df666a85` from the TonyCongqianWang forks.
 
 ## Architecture and gradient contract
@@ -86,6 +86,13 @@ ID and propagates one complete stack. The usual version still encodes the
 master dense and FT layout. Stockfish reads the original 192-key payload and
 the separately identified 64-key `piececount:queen:manyoffi` control.
 
+Nettest's `threats.yaml` opts into the same logical CUDA device mapping and
+`high` matmul policy for training, conversion, FT optimization and checkpoint
+crosscheck. LUT export runs on logical `cuda:0` under that policy. The crosscheck
+compares every serialized expert ID against the frozen checkpoint router and
+fails on any difference. Router scoring itself uses elementwise FP32. Local
+end-to-end CPU export and crosscheck matched all 2,304,000 entries.
+
 K32H3 retains hash `0xAB005CEF` and the native/engine per-perspective rule.
 An enemy queen selects block 2. Any rook or queen with no enemy queen selects
 block 1. A board without rooks or queens selects block 0. The six-state material
@@ -151,8 +158,9 @@ output tensor in addition to transient forward workspace. This benchmark
 isolates dense execution and includes one shared weight preparation in each
 measurement.
 
-The fetched nettest `threats.yaml` is the default-recipe baseline. The MOE11
-recipe preserves its binpack list, training schedule and sampling filters.
+Nettest's base commit `3d0c039` contains the default-recipe baseline.
+The MOE11 branch updates `threats.yaml` and preserves its binpack list,
+training schedule and sampling filters.
 The local pilot losses support the correctness diagnostics above. A playing
 test against the default net is still needed for an Elo comparison.
 

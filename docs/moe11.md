@@ -164,6 +164,31 @@ training schedule and sampling filters.
 The local pilot losses support the correctness diagnostics above. A playing
 test against the default net is still needed for an Elo comparison.
 
+## Routing logs and artifacts
+
+Each validation prints the actual frozen-route utilization across all ranks,
+including separate counts for game and search-tree positions. Recent primary
+exposure is the change in real training counts since the previous validation
+or checkpoint restore. The controller's EMA is retained as a separate column
+in the final table.
+
+The stage run directory contains three small files. `routing-history.csv`
+records one row per validation step with traffic health, pair and regret
+signals, and the latest training router gradient, learning rate, and lambda
+when available. `routing-settings.json` records the training configuration
+and effective runtime. `final-routing.csv` gives one row per expert with
+training primary and probe counts, recent exposure, validation traffic and
+weighted positive regret conditional on primary dispatch, persistent bias,
+and frozen LUT coverage. The trainer prints the final table once. It reuses
+validation at the final step, or evaluates up to eight validation batches
+per rank for a final sample if needed. Unavailable validation cells are
+left blank.
+
+The nettest branch `codex/moe11-diagnostic` runs the first 50 epochs of the
+full recipe's schedule. It publishes the three small files alongside the net
+and prints their download links. Attempts that return control to nettest
+can publish reports already written even if training is incomplete.
+
 ## Reproduce the checks
 
 Build the loader in the trainer worktree and Stockfish in its own worktree.

@@ -1,0 +1,237 @@
+"""Compact routing diagnostics that can be retrieved without a checkpoint."""
+
+import csv
+import json
+import math
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+
+
+def traffic_health(values):
+    total = sum(values)
+    shares = [value / total for value in values] if total else []
+    return {
+        "active": sum(value > 0 for value in values),
+        "effective_experts": math.exp(-sum(p * math.log(p) for p in shares if p))
+        if shares
+        else 0.0,
+        "max_share": max(shares, default=0.0),
+        "below_10pct_uniform": sum(p * len(values) < 0.1 for p in shares),
+    }
+
+
+def write_csv(path, fields, rows):
+    pending = path.with_suffix(".tmp")
+    with pending.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fields)
+        writer.writeheader()
+        writer.writerows(rows)
+    pending.replace(path)
+
+
+class RoutingDiagnostics:
+    def __init__(self, router, directory, rank, world_size):
+        self.router = router
+        self.directory = Path(directory)
+        self.rank = rank
+        self.world_size = world_size
+        self.latest = None
+        self.train_metrics = {}
+        self.reset_training_window(step=0)
+
+    def reset_training_window(self, step):
+        self.window_start = step
+        self.window_primary_start = self.router.primary_counts.clone()
+
+    def write_settings(self, settings):
+        if self.rank == 0:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            path = self.directory / "routing-settings.json"
+            pending = path.with_suffix(".tmp")
+            with pending.open("w") as f:
+                json.dump(settings, f, indent=2, sort_keys=True)
+            pending.replace(path)
+
+    def start_validation(self):
+        # Rows store game and search-tree primary counts, then probe counts.
+        counts = self.router.primary_counts
+        self.counts = counts.new_zeros((3, counts.numel()))
+        dtype = torch.float32 if counts.device.type == "mps" else torch.float64
+        self.regret = counts.new_zeros((2, counts.numel()), dtype=dtype)
+
+    def observe_validation(self, traffic):
+        counts, regret = traffic
+        self.counts += counts
+        self.regret += regret
+
+    def end_validation(self, epoch, step, scope, metrics):
+        if self.world_size > 1:
+            dist.all_reduce(self.counts)
+            dist.all_reduce(self.regret)
+        repeated_step = self.latest is not None and self.latest[0] == step
+        self.latest = (step, scope, self.counts, self.regret)
+        if self.rank != 0:
+            return
+
+        game, tree, _ = self.counts.cpu().tolist()
+        primary = [a + b for a, b in zip(game, tree)]
+        if not repeated_step:
+            self.latest_train_window = (
+                self.window_start,
+                (self.router.primary_counts - self.window_primary_start).tolist(),
+            )
+            self.reset_training_window(step)
+        window_start, recent = self.latest_train_window
+        val_health = traffic_health(primary)
+        recent_health = traffic_health(recent)
+        sample_size = sum(primary)
+        lowest = sorted(range(len(primary)), key=primary.__getitem__)[:5]
+        low_summary = ", ".join(f"{i}={primary[i]}" for i in lowest)
+        print(
+            f"[MOE11 validation traffic] step={step} scope={scope} n={sample_size:,} "
+            f"game={sum(game):,} search_tree={sum(tree):,} "
+            f"active={val_health['active']}/{len(primary)} "
+            f"effective={val_health['effective_experts']:.1f} "
+            f"busiest={val_health['max_share']:.2%} "
+            f"below_10pct_uniform={val_health['below_10pct_uniform']} "
+            f"recent_train_n={sum(recent):,} "
+            f"recent_train_effective={recent_health['effective_experts']:.1f} "
+            f"recent_train_busiest={recent_health['max_share']:.2%} "
+            f"least_used=[{low_summary}]",
+            flush=True,
+        )
+        signal = [
+            f"{name}={metrics[name]:.5g}"
+            for name in (
+                "main_loss",
+                "pair_saturation",
+                "challenger_win_rate",
+                "positive_regret",
+                "heldout_route_churn",
+                "heldout_route_disagreement",
+            )
+            if name in metrics
+        ]
+        if "router_grad_norm" in self.train_metrics:
+            signal.append(
+                f"last_router_grad_norm={self.train_metrics['router_grad_norm']:.5g}"
+            )
+        if signal:
+            print(f"[MOE11 validation signal] {', '.join(signal)}", flush=True)
+        row = {
+            "epoch": epoch,
+            "step": step,
+            "scope": scope,
+            "positions": sample_size,
+            "game_positions": sum(game),
+            "search_tree_positions": sum(tree),
+            "train_window_start_step": window_start,
+            "train_window_positions": sum(recent),
+            **{f"val_{k}": v for k, v in val_health.items()},
+            **{f"recent_train_{k}": v for k, v in recent_health.items()},
+            **{f"val_{k}": v for k, v in metrics.items()},
+            **{f"train_last_{k}": v for k, v in self.train_metrics.items()},
+        }
+        self._record_history(row)
+
+    def _record_history(self, row):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        path = self.directory / "routing-history.csv"
+        rows = []
+        headers = ["epoch", "step", "scope"]
+        if path.exists():
+            with path.open(newline="") as f:
+                reader = csv.DictReader(f)
+                # A retry can resume before a previously published validation.
+                rows = [r for r in reader if int(r["step"]) < row["step"]]
+                headers = reader.fieldnames or headers
+        headers = [*headers, *sorted(row.keys() - set(headers))]
+        write_csv(path, headers, [*rows, row])
+
+    @torch.no_grad()
+    def finish(self, epoch, step):
+        if self.rank != 0:
+            return
+        self.directory.mkdir(parents=True, exist_ok=True)
+        primary = self.router.primary_counts.tolist()
+        challenger = self.router.probe_counts.tolist()
+        ema = self.router.traffic_ema.tolist()
+        bias = self.router.bias.tolist()
+        lut = self.router.lookup_table()
+        # Count on the host once instead of contending on 64 CUDA bins.
+        lut_counts = lut.cpu().long().bincount(minlength=len(primary)).tolist()
+
+        validation = self.latest is not None and self.latest[0] == step
+        scope = self.latest[1] if validation else "unavailable"
+        if validation:
+            game, tree, val_probe = self.latest[2].cpu().tolist()
+            regret_sum, regret_weight = self.latest[3].cpu().tolist()
+            val_total = sum(game) + sum(tree)
+        else:
+            val_total = 0
+
+        recent = (
+            self.latest_train_window[1]
+            if validation
+            else (self.router.primary_counts - self.window_primary_start).tolist()
+        )
+        recent_total = sum(recent)
+        recent_share = [n / recent_total if recent_total else None for n in recent]
+        path = self.directory / "final-routing.csv"
+        print(
+            f"[MOE11 final routing] epoch={epoch} step={step} scope={scope} n={val_total:,}"
+        )
+        print(
+            " ID   Train primary  Recent %    Train probe     Val primary     Game     Tree   Val %   LUT %       Bias    Val regret"
+        )
+        rows = []
+        for expert, count in enumerate(primary):
+            row = {
+                "epoch": epoch,
+                "step": step,
+                "validation_scope": scope,
+                "expert_id": expert,
+                "train_primary_count": count,
+                "recent_train_primary_count": recent[expert],
+                "recent_train_primary_share": recent_share[expert],
+                "train_primary_ema": ema[expert],
+                "train_challenger_count": challenger[expert],
+                "val_primary_count": None,
+                "val_primary_share": None,
+                "val_game_count": None,
+                "val_search_tree_count": None,
+                "val_challenger_count": None,
+                "val_positive_regret": None,
+                "lut_context_count": lut_counts[expert],
+                "lut_context_share": lut_counts[expert] / lut.numel(),
+                "persistent_bias": bias[expert],
+            }
+            if validation:
+                val_count = game[expert] + tree[expert]
+                row.update(
+                    val_primary_count=val_count,
+                    val_primary_share=val_count / val_total if val_total else None,
+                    val_game_count=game[expert],
+                    val_search_tree_count=tree[expert],
+                    val_challenger_count=val_probe[expert],
+                    val_positive_regret=regret_sum[expert] / regret_weight[expert]
+                    if regret_weight[expert]
+                    else None,
+                )
+            rows.append(row)
+            recent_text = f"{recent_share[expert]:8.2%}" if recent_total else "       -"
+            val_share = row["val_primary_share"]
+            share = f"{val_share:7.2%}" if val_share is not None else "      -"
+            regret = row["val_positive_regret"]
+            regret_text = f"{regret:12.4g}" if regret is not None else "           -"
+            print(
+                f"{expert:3d} {count:15,d} {recent_text} {challenger[expert]:14,d} "
+                f"{row['val_primary_count'] if validation else '-':>15} "
+                f"{row['val_game_count'] if validation else '-':>8} "
+                f"{row['val_search_tree_count'] if validation else '-':>8} "
+                f"{share} {row['lut_context_share']:7.2%} {bias[expert]:10.5f} {regret_text}"
+            )
+        write_csv(path, list(rows[0]), rows)
+        print(f"[MOE11 final routing] {path}", flush=True)

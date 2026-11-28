@@ -1,3 +1,5 @@
+import csv
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -29,7 +31,7 @@ def ddp_worker(rank, store, checkpoint):
                 log_every_n_steps=1,
                 callbacks=[],
                 logger=None,
-                default_root_dir=".",
+                default_root_dir=str(checkpoint.parent / "run"),
                 device="cpu",
                 rank=rank,
                 world_size=2,
@@ -85,6 +87,25 @@ def ddp_worker(rank, store, checkpoint):
                 getattr(resumed_router, name), getattr(router, name)
             )
         assert resumed_router.probe_step == 3
+
+        val = make_batch(23, 500 + rank)
+        primary = resumed_router.inference_ids(val[-1])
+        tree = (val[4].flatten() > 1).long()
+        expected = (primary + 64 * tree).bincount(minlength=128).view(2, 64)
+        dist.all_reduce(expected)
+        exposure = resumed_router.primary_counts.clone()
+        new.validate([val])
+        _, scope, observed, regret = new.routing_diagnostics.latest
+        assert scope == "scheduled"
+        torch.testing.assert_close(observed[:2], expected)
+        assert observed[2].sum() == expected.sum() == 46
+        assert (regret[1] > 0).sum() == (expected.sum(dim=0) > 0).sum()
+        torch.testing.assert_close(exposure, resumed_router.primary_counts)
+        if rank == 0:
+            with (checkpoint.parent / "run" / "routing-history.csv").open() as f:
+                [row] = csv.DictReader(f)
+            assert row["positions"] == "46"
+            assert int(row["search_tree_positions"]) == expected[1].sum()
     finally:
         dist.destroy_process_group()
 

@@ -1,6 +1,6 @@
 import math
 from dataclasses import dataclass, field
-from typing import Annotated
+from typing import Annotated, Literal
 
 import tyro
 from tyro.conf import OmitArgPrefixes
@@ -21,6 +21,8 @@ class ModelConfig(LayerStacksConfig):
     """Temperature for the two biased dispatch scores."""
     moe11_exploration: float = 0.05
     """Probability of probing a uniformly selected non-primary expert."""
+    moe11_dispatch: Literal["batch", "persistent"] = "batch"
+    """Use the batch solve for dispatch, or use the persistent bias with next-batch updates."""
     moe11_balance: bool = True
     """Solve a detached dispatch bias on each training batch."""
     moe11_probe_seed: int = 11
@@ -31,6 +33,8 @@ class ModelConfig(LayerStacksConfig):
     def __post_init__(self):
         if not self.moe11:
             return
+        if self.moe11_dispatch not in ("batch", "persistent"):
+            raise ValueError("MOE11 dispatch policy must be batch or persistent")
         if self.ls_remap_data or self.ls_remap_table:
             raise ValueError(
                 "MOE11 requires all 64 experts; clear layer-stack remapping"

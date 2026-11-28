@@ -54,6 +54,7 @@ class NNUEModel(nn.Module):
                 config.moe11_balance,
                 config.moe11_probe_seed,
                 self.feature_hash,
+                dispatch_policy=config.moe11_dispatch,
             )
             if config.moe11
             else None

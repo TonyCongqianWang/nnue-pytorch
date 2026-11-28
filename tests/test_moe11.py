@@ -14,7 +14,7 @@ from model.nnue import (
     calculate_sf_loss,
     soft2_route_loss,
 )
-from model.utils.serialize import NNUEReader, NNUEWriter
+from model.utils.serialize import NNUEReader, NNUEWriter, verify_moe11_lut
 
 
 def make_nnue(**routing):
@@ -490,10 +490,16 @@ def test_exhaustive_lut_serialization_and_expert_permutation():
     writer = NNUEWriter(model, description="MOE11")
     restored = NNUEReader(io.BytesIO(writer.buf), "K32H3^", ModelConfig(L1=16)).model
     assert restored.router is None
-    for ids in torch.arange(CONTEXTS).split(4093):
-        torch.testing.assert_close(
-            restored.route_lut[ids].long(), model.router.inference_ids(ids)
-        )
+    verify_moe11_lut(model, restored)
+    # A different chunk size and an intentionally modified valid expert ID.
+    with torch.no_grad():
+        torch.testing.assert_close(restored.route_lut, model.router.lookup_table(4093))
+        context = 98765
+        saved_id = restored.route_lut[context].clone()
+        restored.route_lut[context] = (saved_id + 1) % EXPERTS
+        with pytest.raises(ValueError, match="LUT mismatch on 1 .*first context 98765"):
+            verify_moe11_lut(model, restored)
+        restored.route_lut[context] = saved_id
     assert writer.buf == NNUEWriter(restored, description="MOE11").buf
 
     batch = make_batch(128)

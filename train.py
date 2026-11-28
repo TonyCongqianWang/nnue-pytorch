@@ -22,6 +22,7 @@ from model.modules.stack_table import (
     table_from_state_dict,
     table_to_str,
 )
+from model.runtime import configure_matmul
 from trainer.callbacks import (
     CheckpointManager,
     DataLoaderBottleneckMonitor,
@@ -316,7 +317,9 @@ def main():
     np.random.seed(args.seed)
     torch.backends.cudnn.benchmark = True
 
-    if accelerator == "cuda":
+    if args.matmul_precision is not None:
+        configure_matmul(accelerator, args.matmul_precision)
+    elif accelerator == "cuda":
         # With act and weight fake-quantization on, every dense GEMM input is
         # k/128 (k <= 127) and every weight k/128 or k/64, all exact in TF32's
         # 11-bit significand, and products are exact in the fp32 accumulator:

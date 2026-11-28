@@ -16,6 +16,28 @@ from ..modules.moe11 import CONTEXTS, EXPERTS, LOADER_KEY, SCHEMA_HASH
 from ..modules.stack_table import table_to_str
 
 
+@torch.no_grad()
+def verify_moe11_lut(checkpoint_model: NNUEModel, exported_model: NNUEModel):
+    router = getattr(checkpoint_model, "router", None)
+    if router is None:
+        return
+    if exported_model.route_lut is None:
+        raise ValueError("MOE11 checkpoint requires a net with a MOE11 routing LUT")
+    expected = router.lookup_table()
+    different = expected != exported_model.route_lut
+    count = int(different.sum())
+    if count:
+        first = int(different.nonzero()[0, 0])
+        raise ValueError(
+            f"MOE11 LUT mismatch on {count:,} of {expected.numel():,} contexts "
+            f"(first context {first}: live {int(expected[first])}, "
+            f"net {int(exported_model.route_lut[first])})"
+        )
+    print(
+        f"MOE11 LUT matches the checkpoint router on all {expected.numel():,} contexts."
+    )
+
+
 def ascii_hist(name, x, bins=7):
     start, end = int(x.min()), int(x.max())
     if start >= end - bins:

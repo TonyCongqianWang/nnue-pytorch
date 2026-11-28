@@ -11,6 +11,7 @@ from tyro.conf import (
 
 from data_loader.config import DataloaderIOConfig, DataloaderSkipConfig
 from model.config import NNUEConfig
+from model.runtime import MatmulPrecision
 
 
 @dataclass(kw_only=True)
@@ -66,6 +67,9 @@ class TrainingConfig:
 
     accelerator: Literal["auto", "cuda", "mps", "cpu"] = "auto"
     """Hardware accelerator. 'auto' picks cuda > mps > cpu in order of availability."""
+
+    matmul_precision: MatmulPrecision | None = None
+    """FP32 matrix multiplication policy shared with export and crosscheck when set."""
 
     compile_backend: Literal["inductor", "cudagraphs"] = "inductor"
     """Which backend to use for torch.compile. inductor works well with larger nets, cudagraphs with smaller nets."""

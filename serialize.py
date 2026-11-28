@@ -3,7 +3,7 @@ import os
 import sys
 import warnings
 from dataclasses import dataclass, field
-from typing import Annotated, Literal
+from typing import Annotated
 
 import torch
 import tyro
@@ -16,6 +16,7 @@ except ImportError as e:
     DataloaderSkipConfig = None
 
 import model as M
+from model.runtime import MatmulPrecision, configure_matmul, resolve_device
 from model.utils.serialize import CountingExporter, NNUEWriter
 
 
@@ -57,8 +58,11 @@ class SerializeConfig:
     """Whether to run FT optimization on the resolved torch device.
     Disable this to force FT optimization to run on the CPU instead."""
 
-    device: int | Literal["cpu", "mps"] = 0
-    """Device to use for ft_optimize acceleration."""
+    device: str = "0"
+    """Device for FT optimization and, with --matmul-precision, learned LUT export."""
+
+    matmul_precision: MatmulPrecision | None = None
+    """Enable matched runtime on --device for learned LUT export and FT optimization."""
 
     loader_num_workers: int = 4
     """Number of workers to use for data loading during FT optimization."""
@@ -112,6 +116,10 @@ def main():
     serialize_config = args.serialize_config
     nnue_config = args.nnue_config
     feature_name = nnue_config.features
+    runtime_device = None
+    if serialize_config.matmul_precision is not None:
+        runtime_device = resolve_device(serialize_config.device)
+        configure_matmul(runtime_device.type, serialize_config.matmul_precision)
 
     comp = serialize_config.compression or serialize_config.ft_compression
     if comp is not None and comp.lower() != "none":
@@ -194,7 +202,9 @@ def main():
             serialize_config.ft_optimize_data,
             serialize_config.ft_optimize_count,
             use_cupy=serialize_config.use_cupy,
-            device=serialize_config.device,
+            device=str(runtime_device)
+            if runtime_device is not None
+            else serialize_config.device,
             loader_num_workers=serialize_config.loader_num_workers,
             loader_config=serialize_config.dataloader_config,
         )
@@ -210,6 +220,11 @@ def main():
             out_dir = os.path.abspath(os.path.dirname(args.target) or os.getcwd())
         os.makedirs(out_dir, exist_ok=True)
 
+        if (
+            runtime_device is not None
+            and getattr(nnue.model, "router", None) is not None
+        ):
+            nnue.model.router.to(runtime_device)
         writer = M.NNUEWriter(
             nnue.model, model_description, verbose=serialize_config.histogram
         )

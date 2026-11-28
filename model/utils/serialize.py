@@ -12,6 +12,7 @@ from torch import nn
 
 from ..config import ModelConfig
 from ..model import NNUEModel
+from ..modules.moe11 import CONTEXTS, EXPERTS, LOADER_KEY, SCHEMA_HASH
 from ..modules.stack_table import table_to_str
 
 
@@ -69,6 +70,8 @@ def get_histogram_callback(hist_title: str, verbose: bool):
 VERSION = 0x6A448AFA
 
 STACK_TABLE_HASH = 0x5A7AB1E5
+MATCHED_CONTROL_HASH = 0x4D4F433B
+MATCHED_CONTROL_KEYS = "piececount:queen:manyoffi"
 DEFAULT_DESCRIPTION = "Network trained with the https://github.com/official-stockfish/nnue-pytorch trainer."
 
 
@@ -116,17 +119,32 @@ class NNUEWriter:
         fc_hash = self.fc_hash(model)
         layer_stacks = model.layer_stacks
 
-        # 1. Plaintext header
-        self.write_header(model, fc_hash ^ STACK_TABLE_HASH, description)
-
-        self.int32(STACK_TABLE_HASH)
-        self.int32(layer_stacks.raw_count)
-        self.int32(layer_stacks.count)
-        self.exporter.extend(
-            struct.pack(
-                f"<{layer_stacks.raw_count}H", *layer_stacks.stack_fallback.tolist()
+        # The routing hash distinguishes the context LUT from the Cartesian table.
+        learned = model.ls_keys == LOADER_KEY
+        table_hash = STACK_TABLE_HASH
+        if learned:
+            table_hash = SCHEMA_HASH
+        elif model.ls_keys == MATCHED_CONTROL_KEYS:
+            table_hash = MATCHED_CONTROL_HASH
+        self.write_header(model, fc_hash ^ table_hash, description)
+        self.int32(table_hash)
+        if learned:
+            self.int32(CONTEXTS)
+            self.int32(EXPERTS)
+            lut = (
+                model.route_lut
+                if model.route_lut is not None
+                else model.router.lookup_table()
             )
-        )
+            self.write_tensor(lut)
+        else:
+            self.int32(layer_stacks.raw_count)
+            self.int32(layer_stacks.count)
+            self.exporter.extend(
+                struct.pack(
+                    f"<{layer_stacks.raw_count}H", *layer_stacks.stack_fallback.tolist()
+                )
+            )
 
         # 2. Payload (Feature Transformer + Layer Stacks)
         self.int32(model.feature_hash ^ (model.L1 * 2))  # Feature transformer hash
@@ -259,31 +277,53 @@ class NNUEReader:
         self.feature_name = feature_name
 
         header_hash = self.read_header()
-        self.read_int32(STACK_TABLE_HASH)
-        raw_count = self.read_int32()
-        stored_count = self.read_int32()
-        remap = list(struct.unpack(f"<{raw_count}H", self.f.read(2 * raw_count)))
-        assert all(f < raw_count and remap[f] == f for f in remap), (
-            "invalid layer-stack table"
-        )
-        assert sum(s == f for s, f in enumerate(remap)) == stored_count, (
-            "layer-stack table count mismatch"
-        )
-        config = replace(config, ls_remap_table=table_to_str(remap))
+        table_hash = self.read_int32()
+        lut = None
+        if table_hash == SCHEMA_HASH:
+            self.read_int32(CONTEXTS)
+            self.read_int32(EXPERTS)
+            raw_lut = bytearray(self.f.read(CONTEXTS))
+            if len(raw_lut) != CONTEXTS:
+                raise EOFError("Truncated MOE11 routing LUT")
+            lut = torch.frombuffer(raw_lut, dtype=torch.uint8)
+            if lut.max().item() >= EXPERTS:
+                raise ValueError("Invalid MOE11 routing LUT")
+            config = replace(config, moe11=True, ls_remap_data="", ls_remap_table="")
+            raw_count = stored_count = EXPERTS
+        elif (
+            table_hash in (STACK_TABLE_HASH, MATCHED_CONTROL_HASH) and not config.moe11
+        ):
+            raw_count = self.read_int32()
+            stored_count = self.read_int32()
+            if table_hash == MATCHED_CONTROL_HASH:
+                if raw_count != EXPERTS:
+                    raise ValueError("Invalid 64-stack control size")
+                config = replace(config, ls_keys=MATCHED_CONTROL_KEYS, ls_factors="")
+            remap = list(struct.unpack(f"<{raw_count}H", self.f.read(2 * raw_count)))
+            assert all(f < raw_count and remap[f] == f for f in remap), (
+                "invalid layer-stack table"
+            )
+            assert sum(s == f for s, f in enumerate(remap)) == stored_count, (
+                "layer-stack table count mismatch"
+            )
+            config = replace(config, ls_remap_table=table_to_str(remap))
+        else:
+            raise ValueError(f"Unsupported routing schema {table_hash:08x}")
 
         self.model = NNUEModel(feature_name, config)
         self.config = config
         fc_hash = NNUEWriter.fc_hash(self.model)
         ls = self.model.layer_stacks
-        expected = (
-            fc_hash ^ self.model.feature_hash ^ (config.L1 * 2) ^ STACK_TABLE_HASH
-        )
+        expected = fc_hash ^ self.model.feature_hash ^ (config.L1 * 2) ^ table_hash
         if header_hash != expected:
             raise ValueError(f"Expected: {expected:x}, got: {header_hash:x}")
         assert ls.count == stored_count and ls.raw_count == raw_count, (
             ls.count,
             stored_count,
         )
+        if lut is not None:
+            self.model.router = None
+            self.model.route_lut = lut
         self.read_int32(
             self.model.feature_hash ^ (self.config.L1 * 2)
         )  # Feature transformer hash

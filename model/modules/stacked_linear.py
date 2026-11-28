@@ -98,14 +98,11 @@ class StackedLinear(nn.Module):
         self.linear.weight.copy_(init_weight.repeat(self.count, 1))
         self.linear.bias.copy_(init_bias.repeat(self.count))
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        ls_indices: torch.Tensor,
-        fake_quantize_weights: bool = False,
-    ) -> torch.Tensor:
-        weight = self.linear.weight
-        bias = self.linear.bias
+    def merged_parameters(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.linear.weight, self.linear.bias
+
+    def prepare(self, fake_quantize_weights: bool):
+        weight, bias = self.merged_parameters()
         ge = self.group_expansion()
         if ge is not None:
             weight = weight + ge[0]
@@ -121,6 +118,19 @@ class StackedLinear(nn.Module):
             bias = self.quantization.fake_quantize_weights(
                 bias, f"{self.layer_key}_bias"
             )
+
+        return weight, bias
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        ls_indices: torch.Tensor,
+        fake_quantize_weights: bool = False,
+        prepared: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        weight, bias = (
+            self.prepare(fake_quantize_weights) if prepared is None else prepared
+        )
 
         if grouped_l1_preferred(self.count) and grouped_l1_applicable(
             x, weight, bias, self.count
@@ -179,41 +189,11 @@ class FactorizedStackedLinear(StackedLinear):
         self.factorized_linear = nn.Linear(in_features, out_features)
         self.zero_virtual_weights()
 
-    def forward(
-        self,
-        x: torch.Tensor,
-        ls_indices: torch.Tensor,
-        fake_quantize_weights: bool = False,
-    ) -> torch.Tensor:
-        merged_weight = self.linear.weight + self.factorized_linear.weight.repeat(
-            self.count, 1
+    def merged_parameters(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            self.linear.weight + self.factorized_linear.weight.repeat(self.count, 1),
+            self.linear.bias + self.factorized_linear.bias.repeat(self.count),
         )
-        merged_bias = self.linear.bias + self.factorized_linear.bias.repeat(self.count)
-        ge = self.group_expansion()
-        if ge is not None:
-            merged_weight = merged_weight + ge[0]
-            merged_bias = merged_bias + ge[1]
-
-        if fake_quantize_weights:
-            if self.quantization is None or self.layer_key is None:
-                raise RuntimeError(
-                    "self.quantization and self.layer_key are required to use fake quantize weights."
-                )
-            merged_weight = self.quantization.fake_quantize_weights(
-                merged_weight, f"{self.layer_key}_weight"
-            )
-            merged_bias = self.quantization.fake_quantize_weights(
-                merged_bias, f"{self.layer_key}_bias"
-            )
-
-        if grouped_l1_preferred(self.count) and grouped_l1_applicable(
-            x, merged_weight, merged_bias, self.count
-        ):
-            return grouped_l1(x, merged_weight, merged_bias, ls_indices, self.count)
-
-        stacked_output = F.linear(x, merged_weight, merged_bias)
-
-        return self.select_output(stacked_output, ls_indices)
 
     @torch.no_grad()
     def zero_virtual_weights(self):

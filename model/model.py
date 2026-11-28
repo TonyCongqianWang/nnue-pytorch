@@ -1,10 +1,20 @@
+from dataclasses import replace
+from typing import NamedTuple
+
 import torch
 from torch import nn
 
 from .config import ModelConfig
 from .modules import ComposedFeatureTransformer, LayerStacks, get_feature_cls
 from .modules.layer_stacks import stack_count, stack_keys
+from .modules.moe11 import EXPERTS, LOADER_KEY, JointRouter, RoutePair, center
 from .quantize import QuantizationManager
+
+
+class CandidatePredictions(NamedTuple):
+    primary: torch.Tensor
+    challenger: torch.Tensor
+    route: RoutePair
 
 
 class NNUEModel(nn.Module):
@@ -24,20 +34,32 @@ class NNUEModel(nn.Module):
         self.quantization = QuantizationManager(config.quantize_config)
 
         # The data loader computes the layer-stack index from these keys
-        self.ls_keys = config.ls_keys
+        self.ls_keys = LOADER_KEY if config.moe11 else config.ls_keys
 
         self.input = ComposedFeatureTransformer(feature_cls, self.L1, self.quantization)
         self.feature_name = self.input.FEATURE_NAME
         self.input_feature_name = self.input.INPUT_FEATURE_NAME
         self.feature_hash = self.input.HASH
-        self.layer_stacks = LayerStacks(
-            stack_count(stack_keys(config.ls_keys)), config, self.quantization
-        )
+        count = EXPERTS if config.moe11 else stack_count(stack_keys(config.ls_keys))
+        dense_config = replace(config, ls_factors="") if config.moe11 else config
+        self.layer_stacks = LayerStacks(count, dense_config, self.quantization)
         self.num_ls_buckets = self.layer_stacks.count
 
         self.weight_clipping = self.quantization.generate_weight_clipping_config(self)
 
         self.input.init_weights()
+        self.router = (
+            JointRouter(
+                config.moe11_exploration,
+                config.moe11_balance,
+                config.moe11_probe_seed,
+                self.feature_hash,
+            )
+            if config.moe11
+            else None
+        )
+        self.probe_chunk = config.moe11_probe_chunk
+        self.register_buffer("route_lut", None, persistent=False)
 
     @torch.no_grad()
     def clip_weights(self, include_input):
@@ -108,6 +130,18 @@ class NNUEModel(nn.Module):
             fake_quantize_weights,
         )
 
+    def whole_stack(
+        self,
+        ft,
+        expert_id,
+        fake_quantize_acts,
+        fake_quantize_weights,
+        prepared=(None, None, None),
+    ):
+        return self.layer_stacks(
+            ft, expert_id, fake_quantize_acts, fake_quantize_weights, prepared
+        )
+
     def forward(
         self,
         us: torch.Tensor,
@@ -117,10 +151,11 @@ class NNUEModel(nn.Module):
         layer_stack_indices: torch.Tensor,
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
+        *,
+        probe: bool = False,
+        update_routes: bool = False,
     ):
-        layer_stack_indices = self.layer_stacks.stack_remap[layer_stack_indices]
-
-        l0_ = self.forward_ft(
+        ft = self.forward_ft(
             us,
             them,
             white_indices,
@@ -128,8 +163,58 @@ class NNUEModel(nn.Module):
             fake_quantize_acts,
             fake_quantize_weights,
         )
-        x = self.layer_stacks(
-            l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
+        if self.ls_keys != LOADER_KEY:
+            expert_id = self.layer_stacks.stack_remap[layer_stack_indices]
+        elif self.route_lut is not None:
+            if probe:
+                raise ValueError("An exported MOE11 LUT supports hard inference only")
+            expert_id = self.route_lut[layer_stack_indices].long()
+        elif probe:
+            route = self.router.pair(layer_stack_indices, update_routes)
+            weights = self.layer_stacks.prepare(fake_quantize_weights)
+            primary = self.whole_stack(
+                ft, route.primary, fake_quantize_acts, fake_quantize_weights, weights
+            )
+            with torch.no_grad():
+                probe_weights = tuple((w.detach(), b.detach()) for w, b in weights)
+                challenger = torch.cat(
+                    [
+                        self.whole_stack(
+                            x,
+                            ids,
+                            fake_quantize_acts,
+                            fake_quantize_weights,
+                            probe_weights,
+                        )
+                        for x, ids in zip(
+                            ft.detach().split(self.probe_chunk),
+                            route.challenger.split(self.probe_chunk),
+                        )
+                    ]
+                )
+            return CandidatePredictions(primary, challenger, route)
+        else:
+            expert_id = self.router.inference_ids(layer_stack_indices)
+
+        return self.whole_stack(
+            ft, expert_id, fake_quantize_acts, fake_quantize_weights
         )
 
-        return x
+    @torch.no_grad()
+    def compare_dispatch(self, batch, fake_quantize_acts, fake_quantize_weights):
+        """Compare a read-only batch solve with the frozen export bias."""
+        us, them, white, black, _, _, context_id = batch
+        logits = self.router(context_id)
+        live = (logits + self.router.batch_bias(logits)).argmax(dim=1)
+        frozen = (logits + center(self.router.bias)).argmax(dim=1)
+        ft = self.forward_ft(
+            us, them, white, black, fake_quantize_acts, fake_quantize_weights
+        )
+        weights = self.layer_stacks.prepare(fake_quantize_weights)
+        live_y = self.whole_stack(
+            ft, live, fake_quantize_acts, fake_quantize_weights, weights
+        )
+        frozen_y = self.whole_stack(
+            ft, frozen, fake_quantize_acts, fake_quantize_weights, weights
+        )
+        return live, frozen, live_y, frozen_y

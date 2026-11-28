@@ -96,7 +96,7 @@ def solve_biases(
         biases = biases - biases.mean()
         span = biases.max() - biases.min()
         biases = biases * (max_range / span.clamp_min(1e-12)).clamp(max=1)
-    return biases
+    return torch.stack((biases, initial, target))
 
 
 # Lazy compilation is used only on the training GPU. CPU checks stay lightweight.
@@ -105,7 +105,7 @@ _compiled_solve = torch.compile(solve_biases, fullgraph=True)
 
 @torch.compiler.disable
 @torch.no_grad()
-def gather_and_solve(scores, biases, rank_target, ema):
+def gather_and_solve(scores, biases, rank_target, ema, strength, max_strength):
     """Equal local batches, as provided by the training pipeline; no host copies."""
     scores = scores.detach().float().contiguous()
     distributed = dist.is_available() and dist.is_initialized()
@@ -128,13 +128,13 @@ def gather_and_solve(scores, biases, rank_target, ema):
             biases,
             rank_target,
             ema,
-            0.25,
-            0.75,
+            strength,
+            max_strength,
             0.01,
             4.0,
         )
     else:
-        result = scores.new_empty(experts)
+        result = scores.new_empty((3, experts))
     if world > 1:
         dist.broadcast(result, src=0)
     return result

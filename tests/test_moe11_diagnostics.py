@@ -49,6 +49,10 @@ def test_validation_regret_and_final_summary(tmp_path, monkeypatch, capsys):
     diagnostics.finish(2, 20)
     summary = capsys.readouterr().out
     assert "[MOE11 final routing] epoch=2 step=20 scope=scheduled n=19" in summary
+    profile = (tmp_path / "routing-profile.txt").read_text()
+    assert "Heavy % STM : OPP" in profile and "Wing % (0/1/2/3/4)" in profile
+    assert len([line for line in profile.splitlines() if line.startswith("|")]) == 65
+    assert profile in summary
     with (tmp_path / "final-routing.csv").open() as f:
         table = list(csv.DictReader(f))
     assert len(table) == 64

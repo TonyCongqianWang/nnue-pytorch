@@ -1,0 +1,199 @@
+# MOE11
+
+| Repository | Fetched default | Base commit |
+| --- | --- | --- |
+| nnue-pytorch | `master` | `3f95157e4f2009dcb49facdbcc9e5945142f685e` |
+| Stockfish | `master` | `7a41728ab05c68e2d3028813ed0d5e2c027fa9d6` |
+| nettest | `main` | `3d0c03966d196f14765a2086899f076ff74d250b` |
+
+The trainer default advanced to `3f95157` after the brief was written. The new
+base changes training defaults. The architecture, data transport, loss and
+serialization were audited on the fetched versions. Each repository uses a
+dedicated `codex/moe11` worktree. The nettest recipe pins trainer
+`a5b7889b2aa49989cedc5e89f3f9ceff559311d6` and engine
+`4890ab51e5fdd59ecaa148c7108a7f90df666a85` from the TonyCongqianWang forks.
+
+## Architecture and gradient contract
+
+`--moe11` allocates 64 independent parameter slots for the master FC0, FC1,
+and readout plus FC0 skip. It uses master's global FC0 factorizer, layer widths
+1024/32/32, identical-stack initialization, and clipping and quantization
+semantics. Cartesian group factors and remapping are disabled. The loader
+returns one side-to-move-relative context ID in the existing dispatch input.
+The ID packs two 240-state material tuples, one five-state pawn-wing field, and
+one eight-state king field. The material tuples use capped non-king counts,
+relative pawn bands and six heavy-material categories. The FP32 router combines
+learned field embeddings into a linear term and a ReLU interaction for each
+expert. Its parameters use the base AdamW learning rate with zero weight decay.
+
+The feature transformer runs once. The primary and challenger each execute
+their own complete stack with the same QAT flags and prepared weight values.
+The primary prediction is hard. The challenger runs under `no_grad` on detached
+FT activations and detached weights. Probe chunks cap transient allocations;
+the default is 8,192 rows per chunk and every row is evaluated. CPU fallback
+calculates the stacked affine rows and gathers the chosen rows at each layer.
+The grouped CUDA kernel is selected by the existing dispatcher when applicable.
+
+For the selected experts `a` and `b`, both losses use one draw of lambda and one
+set of targets and sample weights. Each prediction gets its own QP asymmetry
+calculation. The master reduction gives `L_main = sum(w * ell_a) / sum(w)`.
+The routing loss is the weighted mean of the two detached task costs under
+`softmax((logits + detached_dispatch_bias)[a,b] / T)`. In each example the
+derivative on the challenger logit is
+
+```
+(w / sum(w)) * p_a * p_b * (ell_b - ell_a) / T
+```
+
+The primary logit receives the opposite derivative. `alpha` scales the pair
+surrogate. `L_main` trains the FT, shared FC0 factorizer and primary expert.
+`L_route` trains the router. DDP receives both predictions and the selected
+live score pair from its wrapped forward. Loss normalization follows master's
+per-rank reduction and DDP gradient averaging.
+
+## Dispatch and export
+
+Four detached quantile sweeps solve one bias per training batch, using rank-zero
+gather and broadcast for DDP. The requested traffic moves toward uniform from
+the batch assignments, with base strength 0.25 and recovery up to 0.75 from
+EMA traffic. The score span of the solved correction is capped at 4.0.
+The selected score pair uses that exact solved bias. The persistent inference
+bias moves 10% toward the solved bias, and the traffic EMA moves 1% toward the
+global actual primary share. Both biases are centered, including at restore.
+Real primary and probe counts are kept separately. The optional
+`--moe11-dispatch=persistent` ablation uses the pre-update persistent bias
+for the primary and pair probabilities. It still solves the batch and updates
+the persistent bias for the next batch.
+
+The default challenger is the biased runner-up. An independent 5% draw
+chooses uniformly among the other 63 experts instead. The argument defaults
+are `alpha=1` and `T=1`. The checkpoint saves the probe seed and step counter,
+the routing and feature identities, controller buffers and traffic, and the
+optimizer. The trainer saves rank-local torch RNG and lambda jitter for
+same-world-size replay.
+
+Validation selects its hard primary using the frozen persistent bias and
+runs a deterministic runner-up for diagnostics. A fixed sample from the
+first validation batch is also evaluated under a read-only batch solve and
+the frozen bias. This logs the dispatch gap and churn on the same positions.
+Model selection uses hard-primary task loss.
+
+Export regenerates all 2,304,000 top-1 IDs from the current router and frozen
+bias. Serialization writes the routing schema hash `0x4D4F453B` and one byte
+per context, followed by the master FT and 64 dense payloads in expert order.
+The global factorizer is coalesced into every expert. Stockfish looks up one
+ID and propagates one complete stack. The usual version still encodes the
+master dense and FT layout. Stockfish reads the original 192-key payload and
+the separately identified 64-key `piececount:queen:manyoffi` control.
+
+K32H3 retains hash `0xAB005CEF` and the native/engine per-perspective rule.
+An enemy queen selects block 2. Any rook or queen with no enemy queen selects
+block 1. A board without rooks or queens selects block 0. The six-state material
+fields are confined to the router.
+
+## Local evidence
+
+- The CPU suite covered the adversarial complete-stack preference, the finite
+  difference and autograd derivative, alpha/temperature scaling, isolated FT,
+  factorizer and router gradients, full probe coverage, frozen validation
+  dispatch, master loss/jitter parity, eager/compiled parity, and serialization.
+- The two-rank Gloo fixture checked static-graph DDP, globally replicated
+  traffic, optimizer and rank-local jitter replay, and continuation into the
+  same next step. The existing two-rank trainer tests also passed.
+- The AVX2 Stockfish fixture compared both perspectives' active H3 indices and
+  blocks, last-major capture, all promotion piece types, promoted material,
+  incremental versus fresh accumulators, exported context and expert IDs, and
+  QAT predictions within one engine internal unit. It tested byte-identical
+  engine serialization, rejection of the old H3 identity and malformed LUT
+  entries, and the 64-stack control. The standard crosscheck processed 1,024
+  positions, with mean absolute QAT error 0.40 and maximum 0.94 internal units.
+  The Python check compared the LUT against the live router on every context and
+  verified output parity under a shared expert permutation.
+- CPU PyTorch 2.8 and CPU Inductor were available locally. CUDA kernels,
+  single-GPU and NCCL multi-GPU runs, and playing-strength measurements remain
+  unverified.
+
+Four 16-step pilots used native local binpacks, full feature/width defaults,
+256 positions per batch, two 2,048-position epochs, four unquantized warmup
+steps, and 512 validation positions per epoch. They used the same initialization
+seed, warmup, AdamW setup, sampling options and validation stream. The local
+binpacks were a truncated relabeled Fishpack and one relabeled search-tree
+pack. The eight logged alpha-1 batches averaged 75.7% search-tree positions
+(range 72.3%–78.9%) for this local input mix. All four runs used
+`tree-sample-accept=0.12`, `decided-score=1000` and `decided-accept=0.3`.
+
+| Pilot | Epoch 2 hard train loss | Epoch 2 hard validation loss | Last logged router grad norm |
+| --- | ---: | ---: | ---: |
+| MOE11, alpha 1 | 0.08033 | 0.03746 | 0.000738 |
+| MOE11, alpha 0 with full probes | 0.08050 | 0.03750 | 0 |
+| MOE11, persistent-dispatch ablation | 0.08029 | 0.03732 | 0.000775 |
+| Handcrafted 64, group factors off | 0.08123 | 0.03781 | — |
+
+The alpha-1 run gave all 64 experts primary traffic by step 4. Over 4,096
+positions, the per-expert totals ranged from 15 to 493 primary positions and
+27 to 289 challenger positions. At step 16 the mean pair signal was 0.2484
+with zero sampled saturation or nonfinite values, the challenger won 45.3%
+of comparisons, and mean positive regret was 0.00138. The read-only batch
+solve and export bias disagreed on 15.2% of the fixed validation sample at
+the end. The weighted losses were 0.030572 under the batch solve and
+0.030536 under the frozen bias. Export route churn between validations was
+10.2%. The pilot establishes a measurable task-preference signal and broadly
+distributed exposure, with substantial traffic skew and a visible dispatch gap.
+The persistent-dispatch pilot matched export assignments at the same bias
+snapshot throughout training. It exposed 63 experts through step 16 and sent
+610 positions to its busiest expert. The difference in exposure supports
+retaining the batch-solved default for the planned experiment.
+
+The 1,024-row QAT dense benchmark measured 119.0 ms for the primary and
+167.5 ms with the full challenger pass on two CPU threads. Both saved
+14,737,408 bytes of unique autograd storage. The challenger retained a 4,096-byte
+output tensor in addition to transient forward workspace. This benchmark
+isolates dense execution and includes one shared weight preparation in each
+measurement.
+
+The fetched nettest `threats.yaml` is the default-recipe baseline. The MOE11
+recipe preserves its binpack list, training schedule and sampling filters.
+The local pilot losses support the correctness diagnostics above. A playing
+test against the default net is still needed for an Elo comparison.
+
+## Reproduce the checks
+
+Build the loader in the trainer worktree and Stockfish in its own worktree.
+Use the same Stockfish SIMD flags when linking the C++ fixture as when
+building the engine. For an AVX2 Stockfish build, run from the trainer root.
+
+```sh
+cmake -S data_loader/cpp -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j4
+
+make -C "$STOCKFISH_SRC" -j4 build ARCH=x86-64-avx2
+c++ -std=c++17 -O2 -DNDEBUG -DIS_64BIT -DUSE_POPCNT -DUSE_AVX2 \
+    -DUSE_SSE41 -DUSE_SSSE3 -DUSE_SSE2 -mavx2 -mbmi -mpopcnt \
+    -I "$STOCKFISH_SRC" -c tests/moe11_engine_probe.cpp -o /tmp/moe11-fixture.o
+(cd "$STOCKFISH_SRC" && find . -maxdepth 1 -name '*.o' ! -name main.o -print0 | \
+    xargs -0 c++ -flto -pthread /tmp/moe11-fixture.o -o /tmp/moe11-engine-probe)
+MOE11_ENGINE_PROBE=/tmp/moe11-engine-probe python -m pytest -q tests/test_moe11*.py
+
+python -m scripts.benchmark_moe11 --batch-size 1024 --threads 2
+```
+
+The local pilot command used the following options, with paths to the local
+game and search-tree binpacks supplied by the caller.
+
+```sh
+python -u train.py "$GAME_BINPACK" "$TREE_BINPACK" \
+    --validation-datasets .pgo/small.binpack --accelerator cpu --threads 2 \
+    --batch-size 256 --epoch-size 2048 --validation-size 512 --max-epochs 2 \
+    --shuffle-buffer-entries 16384 --data-loader-threads 1 --data-loader-queue-size 1 \
+    --no-pin-memory --init-seed 1 --fake-quant-warmup-steps 4 \
+    --tree-sample-accept 0.12 --decided-score 1000 --decided-accept 0.3 \
+    --network-save-period 0 --save-last-network False --async-checkpoint-save False \
+    --default-root-dir "$MOE11_PILOT_DIR" --moe11
+```
+
+Set `--moe11-alpha 0` or `--moe11-dispatch persistent` for the routing ablations.
+For the capacity control, substitute `--ls-keys piececount:queen:manyoffi
+--ls-factors ''` for `--moe11`.
+
+The nettest plan expands locally. Its GitHub-fetch stages require the pinned
+implementation commits to be accessible to the runner.

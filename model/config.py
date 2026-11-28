@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass, field
 from typing import Annotated
 
@@ -12,6 +13,37 @@ from .quantize import QuantizationConfig
 # 3 layer fully connected network
 @dataclass(kw_only=True)
 class ModelConfig(LayerStacksConfig):
+    moe11: bool = False
+    """Learn one joint route for 64 complete dense stacks."""
+    moe11_alpha: float = 1.0
+    """Weight of the MOE11 pairwise routing loss."""
+    moe11_temperature: float = 1.0
+    """Temperature for the two biased dispatch scores."""
+    moe11_exploration: float = 0.05
+    """Probability of probing a uniformly selected non-primary expert."""
+    moe11_balance: bool = True
+    """Solve a detached dispatch bias on each training batch."""
+    moe11_probe_seed: int = 11
+    """Base seed for the checkpointed challenger streams."""
+    moe11_probe_chunk: int = 8192
+    """Maximum rows per no-grad dense probe chunk."""
+
+    def __post_init__(self):
+        if not self.moe11:
+            return
+        if self.ls_remap_data or self.ls_remap_table:
+            raise ValueError(
+                "MOE11 requires all 64 experts; clear layer-stack remapping"
+            )
+        if not math.isfinite(self.moe11_alpha) or self.moe11_alpha < 0:
+            raise ValueError("MOE11 alpha must be finite and nonnegative")
+        if not math.isfinite(self.moe11_temperature) or self.moe11_temperature <= 0:
+            raise ValueError("MOE11 temperature must be finite and positive")
+        if not 0 <= self.moe11_exploration <= 1 or self.moe11_probe_chunk < 1:
+            raise ValueError(
+                "Invalid MOE11 exploration probability or probe chunk size"
+            )
+
     @staticmethod
     def add_model_args(parser):
         parser.add_argument(

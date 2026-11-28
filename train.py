@@ -146,6 +146,9 @@ def prepare_stack_table(args) -> None:
         ckpt = torch.load(
             args.resume_from_checkpoint, map_location="cpu", weights_only=False
         )
+        M.use_checkpoint_stack_table(args.nnue_config, ckpt)
+        if mc.moe11:
+            return
         table = table_from_state_dict(ckpt["state_dict"])
         if table is not None:
             mc.ls_remap_table = table
@@ -288,6 +291,19 @@ def main():
         # from .pt the optimizer is only created after the training is started
         nnue.max_epoch = max_epoch
         nnue.num_batches_per_epoch = args.num_batches_per_epoch
+        if (nnue.model.ls_keys == "moe11") != args.nnue_config.model_config.moe11:
+            raise ValueError(
+                "The resumed model and training config must use the same routing schema"
+            )
+        if nnue.model.ls_keys == "moe11" and nnue.model.router is None:
+            raise ValueError(
+                "Resume MOE11 from a trainer checkpoint or model with live router weights"
+            )
+        if nnue.model.ls_keys == "moe11":
+            mc = args.nnue_config.model_config
+            nnue.model.router.exploration = mc.moe11_exploration
+            nnue.model.router.balance = mc.moe11_balance
+            nnue.model.probe_chunk = mc.moe11_probe_chunk
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index
 

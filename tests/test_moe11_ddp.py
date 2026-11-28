@@ -1,0 +1,96 @@
+import pytest
+import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from test_moe11 import make_batch, make_nnue
+
+from trainer.engine import SimpleTrainer
+
+
+def ddp_worker(rank, store, checkpoint):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{store}", rank=rank, world_size=2
+    )
+    try:
+
+        def create_trainer():
+            model = make_nnue(moe11_exploration=1.0)
+            optimizer, schedulers = model.configure_optimizers()
+            if isinstance(optimizer, list):
+                (optimizer,) = optimizer
+            return SimpleTrainer(
+                model=model,
+                optimizer=optimizer,
+                schedulers=schedulers,
+                max_epochs=1,
+                check_val_every_n_epoch=1,
+                gradient_clip_val=None,
+                log_every_n_steps=1,
+                callbacks=[],
+                logger=None,
+                default_root_dir=".",
+                device="cpu",
+                rank=rank,
+                world_size=2,
+                local_rank=rank,
+            )
+
+        torch.manual_seed(18)
+        trainer = create_trainer()
+        router = trainer.model.model.router
+        initial = [p.detach().clone() for p in router.parameters()]
+        torch.manual_seed(500 + rank)  # exercise rank-local lambda jitter replay
+
+        def run(trainer, seed):
+            batch = make_batch(23, 100 * rank + seed)
+            trainer.optimizer.zero_grad(set_to_none=True)
+            outputs = trainer._training_step(batch)
+            outputs["loss"].backward()
+            trainer.optimizer.step()
+            trainer.global_step += 1
+            return outputs["loss"].detach()
+
+        run(trainer, 1)
+        run(trainer, 2)
+        assert any(not torch.equal(p, q) for p, q in zip(router.parameters(), initial))
+        assert router.probe_step == 2
+        assert router.primary_counts.sum() == router.probe_counts.sum() == 2 * 2 * 23
+        for buffer in [
+            router.bias,
+            router.last_dispatch_bias,
+            router.primary_counts,
+            router.probe_counts,
+        ]:
+            remote = buffer.clone()
+            dist.broadcast(remote, src=0)
+            torch.testing.assert_close(remote, buffer, rtol=0, atol=0)
+        for p in router.parameters():
+            remote = p.detach().clone()
+            dist.broadcast(remote, src=0)
+            torch.testing.assert_close(remote, p, rtol=0, atol=0)
+
+        trainer.save_checkpoint(str(checkpoint))
+        dist.barrier()
+        loss = run(trainer, 3)
+        new = create_trainer()
+        new.load_checkpoint(str(checkpoint))
+        replay = run(new, 3)
+        torch.testing.assert_close(replay, loss, rtol=0, atol=0)
+        for a, b in zip(new.model.model.parameters(), trainer.model.model.parameters()):
+            torch.testing.assert_close(a, b, rtol=0, atol=0)
+        resumed_router = new.model.model.router
+        for name in ("bias", "primary_counts", "probe_counts", "traffic_ema"):
+            torch.testing.assert_close(
+                getattr(resumed_router, name), getattr(router, name)
+            )
+        assert resumed_router.probe_step == 3
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(
+    not dist.is_gloo_available(), reason="Requires two local Gloo CPU ranks"
+)
+def test_moe11_ddp_static_graph_and_resume(tmp_path):
+    mp.spawn(ddp_worker, args=(tmp_path / "store", tmp_path / "ddp.ckpt"), nprocs=2)

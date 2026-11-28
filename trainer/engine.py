@@ -6,6 +6,7 @@ while keeping `model.NNUE` as a plain `torch.nn.Module`.
 
 from __future__ import annotations
 
+import inspect
 import os
 from collections.abc import Iterable
 from typing import Any
@@ -163,9 +164,14 @@ class SimpleTrainer:
                 "gradient_as_bucket_view": True,
                 "static_graph": True,
                 "find_unused_parameters": False,
-                "forward_sync_buffers": False,
                 "bucket_cap_mb": 50,
             }
+            buffer_arg = (
+                "forward_sync_buffers"
+                if "forward_sync_buffers" in inspect.signature(DDP).parameters
+                else "broadcast_buffers"
+            )
+            kwargs[buffer_arg] = False
             if self.device.type == "cuda":
                 kwargs["device_ids"] = [self.local_rank]
                 kwargs["output_device"] = self.local_rank
@@ -196,37 +202,10 @@ class SimpleTrainer:
 
     def _training_step(self, batch):
         if self._ddp_model is not None:
-            # DDP wraps the inner NNUEModel; run its forward to get scorenet,
-            # then compute the loss on the plain NNUE object.
-            (
-                us,
-                them,
-                white_indices,
-                black_indices,
-                _outcome,
-                _score,
-                layer_stack_indices,
-            ) = batch
-            quantize = self.global_step >= self.model.config.fake_quant_warmup_steps
-            scorenet = self._ddp_model(
-                us,
-                them,
-                white_indices,
-                black_indices,
-                layer_stack_indices,
-                self.model.config.use_fake_act_quantization and quantize,
-                self.model.config.use_fake_weight_quantization and quantize,
+            return _unwrap_module(self.model).train_step(
+                batch, self.current_epoch, self.global_step, forward=self._ddp_model
             )
-            loss = _unwrap_module(self.model).compute_loss_with_scorenet(
-                scorenet, batch, self.global_step
-            )
-            _unwrap_module(self.model).loss_metrics["train_loss_epoch"].update(
-                loss.detach()
-            )
-            outputs = {"loss": loss, "train_loss": loss.detach()}
-        else:
-            outputs = self.model.train_step(batch, self.current_epoch, self.global_step)
-        return outputs
+        return self.model.train_step(batch, self.current_epoch, self.global_step)
 
     # ------------------------------------------------------------------
     # Checkpointing
@@ -254,6 +233,22 @@ class SimpleTrainer:
 
         # Callback-level hooks.
         self._call_callbacks("on_save_checkpoint", self, checkpoint)
+
+        if getattr(getattr(unwrapped, "model", None), "router", None) is not None:
+            local_rng = {
+                "cpu": torch.get_rng_state(),
+                "jitter": unwrapped.lambda_scheduler.jitter_buffer.detach()
+                .cpu()
+                .clone(),
+            }
+            if self.device.type == "cuda":
+                local_rng["cuda"] = torch.cuda.get_rng_state(self.device)
+            if self.world_size > 1:
+                rank_states = [None] * self.world_size if self.rank == 0 else None
+                dist.gather_object(local_rng, rank_states, dst=0)
+            else:
+                rank_states = [local_rng]
+            checkpoint["moe11_rank_rng"] = rank_states
 
         if self.rank == 0:
             parent = os.path.dirname(path)
@@ -291,6 +286,14 @@ class SimpleTrainer:
             unwrapped.on_load_checkpoint(checkpoint, resuming=True)
 
         self._call_callbacks("on_load_checkpoint", self, checkpoint)
+        if rank_states := checkpoint.get("moe11_rank_rng"):
+            # Rank zero's stream supports a change in world size. Same-world
+            # resumes restore each rank's exact lambda RNG and batch jitter.
+            rng = rank_states[self.rank % len(rank_states)]
+            torch.set_rng_state(rng["cpu"].cpu())
+            if self.device.type == "cuda" and "cuda" in rng:
+                torch.cuda.set_rng_state(rng["cuda"].cpu(), self.device)
+            unwrapped.lambda_scheduler.jitter_buffer.copy_(rng["jitter"])
         return checkpoint
 
     # ------------------------------------------------------------------
@@ -340,6 +343,36 @@ class SimpleTrainer:
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
 
+            should_log = (batch_idx + 1) % self.log_every_n_steps == 0 or (
+                batch_idx + 1
+            ) == self.num_training_batches
+            routing = outputs.get("routing")
+            if routing and should_log:
+                router = self.model.model.router
+                routing["router_grad_norm"] = torch.nn.utils.get_total_norm(
+                    [p.grad for p in router.parameters() if p.grad is not None]
+                )
+                names, values = zip(*routing.items())
+                stats = torch.stack(values)
+                if self.world_size > 1:
+                    dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+                    stats /= self.world_size
+                if self.rank == 0:
+                    route_logs = {
+                        f"moe11/train/{k}": v for k, v in zip(names, stats.tolist())
+                    }
+                    for label, counts in (
+                        ("primary", router.primary_counts),
+                        ("probe", router.probe_counts),
+                    ):
+                        route_logs.update(
+                            {
+                                f"moe11/{label}_count/{i:02d}": n
+                                for i, n in enumerate(counts.tolist())
+                            }
+                        )
+                    self._log_metrics(route_logs, step=self.global_step + 1)
+
             if self.gradient_clip_val is not None and self.gradient_clip_val > 0:
                 torch.nn.utils.clip_grad_norm_(
                     self.model.parameters(), self.gradient_clip_val
@@ -358,9 +391,7 @@ class SimpleTrainer:
             # when logging is due or when a callback needs the scalar.
             self.callback_metrics["train_loss"] = outputs["train_loss"].detach()
 
-            if (batch_idx + 1) % self.log_every_n_steps == 0 or (
-                batch_idx + 1
-            ) == self.num_training_batches:
+            if should_log:
                 # Transfer both scalars together to avoid a separate GPU sync
                 # for lambda when logging the loss.
                 train_loss, current_lambda = torch.stack(
@@ -421,6 +452,8 @@ class SimpleTrainer:
 
         total_val_loss = None
         num_val_batches = 0
+        route_sums = {}
+        route_counts = {}
 
         with torch.no_grad():
             for batch_idx, batch in enumerate(val_loader):
@@ -442,6 +475,9 @@ class SimpleTrainer:
                     val_loss if total_val_loss is None else (total_val_loss + val_loss)
                 )
                 num_val_batches += 1
+                for key, value in outputs.get("routing", {}).items():
+                    route_sums[key] = route_sums.get(key, 0) + value
+                    route_counts[key] = route_counts.get(key, 0) + 1
 
                 self._call_callbacks(
                     "on_validation_batch_end", self, batch, batch_idx, outputs
@@ -457,6 +493,20 @@ class SimpleTrainer:
             dist.all_reduce(mean_tensor, op=dist.ReduceOp.SUM)
             mean_tensor /= self.world_size
             mean_val_loss = mean_tensor.item()
+
+        if route_sums:
+            keys = sorted(route_sums)
+            sums = torch.stack([route_sums[k] for k in keys])
+            if self.world_size > 1:
+                dist.all_reduce(sums, op=dist.ReduceOp.SUM)
+                sums /= self.world_size
+            self._log_metrics(
+                {
+                    f"moe11/val/{k}": value / route_counts[k]
+                    for k, value in zip(keys, sums.tolist())
+                },
+                step=self.global_step,
+            )
 
         self.callback_metrics["val_loss_epoch"] = mean_val_loss
         self._log_metrics(

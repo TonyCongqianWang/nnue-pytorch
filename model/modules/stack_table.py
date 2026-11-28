@@ -71,6 +71,15 @@ def table_from_state_dict(state_dict) -> str | None:
 def use_checkpoint_stack_table(nnue_config, checkpoint: dict) -> None:
     """Before building a model to load a checkpoint into: take the checkpoint's layer-stack table."""
     mc = nnue_config.model_config
+    for name, state in checkpoint["state_dict"].items():
+        if name.endswith("router._extra_state"):
+            from .moe11 import SCHEMA_HASH
+
+            if state.get("schema") != SCHEMA_HASH:
+                raise ValueError("Unsupported checkpoint routing schema")
+            mc.moe11 = True
+            mc.__post_init__()
+            return
     if not mc.ls_remap_table:
         table = table_from_state_dict(checkpoint["state_dict"])
         if table is not None:

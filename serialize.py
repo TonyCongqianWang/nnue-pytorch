@@ -145,7 +145,7 @@ def main():
                 feature_name,
                 config=nnue_config.model_config,
             )
-            nnue_config.model_config.ls_remap_table = reader.config.ls_remap_table
+            nnue_config.model_config = reader.config
             nnue = M.NNUE(
                 config=nnue_config,
             )

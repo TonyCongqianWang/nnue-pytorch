@@ -303,6 +303,7 @@ def main():
             mc = args.nnue_config.model_config
             nnue.model.router.exploration = mc.moe11_exploration
             nnue.model.router.balance = mc.moe11_balance
+            nnue.model.router.dispatch_policy = mc.moe11_dispatch
             nnue.model.probe_chunk = mc.moe11_probe_chunk
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index

@@ -51,10 +51,19 @@ class RoutePair(NamedTuple):
 
 
 class JointRouter(nn.Module):
-    def __init__(self, exploration: float, balance: bool, seed: int, feature_hash: int):
+    def __init__(
+        self,
+        exploration: float,
+        balance: bool,
+        seed: int,
+        feature_hash: int,
+        *,
+        dispatch_policy: str = "batch",
+    ):
         super().__init__()
         self.exploration = exploration
         self.balance = balance
+        self.dispatch_policy = dispatch_policy
         self.seed = seed
         self.feature_hash = feature_hash
         self.probe_step = 0
@@ -127,7 +136,8 @@ class JointRouter(nn.Module):
     @torch.no_grad()
     def select(self, logits: Tensor, training: bool):
         persistent = center(self.bias)
-        dispatch = self.batch_bias(logits) if training and self.balance else persistent
+        solved = self.batch_bias(logits) if training and self.balance else persistent
+        dispatch = solved if self.dispatch_policy == "batch" else persistent
 
         scores = logits + dispatch
         primary = scores.argmax(dim=1)
@@ -158,7 +168,7 @@ class JointRouter(nn.Module):
             self.probe_counts.add_(counts[1])
             self.traffic_ema.lerp_(counts[0].float() / counts[0].sum(), 0.01)
             self.last_dispatch_bias.copy_(dispatch)
-            self.bias.copy_(center(persistent.lerp(dispatch, 0.1)))
+            self.bias.copy_(center(persistent.lerp(solved, 0.1)))
             self.probe_step += 1
         else:
             challenger = runner_up

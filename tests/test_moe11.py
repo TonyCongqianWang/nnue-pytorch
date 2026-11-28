@@ -412,6 +412,28 @@ def test_pair_uses_batch_solve_snapshot_and_eval_uses_persistent_bias(monkeypatc
             assert value == state[k]
 
 
+def test_persistent_dispatch_applies_solve_to_next_batch(monkeypatch):
+    torch.manual_seed(46)
+    router = make_nnue(moe11_dispatch="persistent", moe11_exploration=0.0).model.router
+    ids = make_batch()[-1]
+    logits = router(ids).detach()
+    start_bias = router.bias.clone()
+    solved = torch.linspace(-1, 1, EXPERTS)
+    monkeypatch.setattr(router, "batch_bias", lambda _: solved)
+    route = router.pair(ids, True)
+    expected = (logits + start_bias).argsort(dim=1, descending=True, stable=True)[:, :2]
+    assert torch.equal(torch.stack(route[:2], dim=1), expected)
+    torch.testing.assert_close(route.scores, (logits + start_bias).gather(1, expected))
+    assert not route.disagreement.any()
+    torch.testing.assert_close(router.last_dispatch_bias, start_bias)
+    torch.testing.assert_close(router.bias, solved * 0.1)
+    torch.testing.assert_close(
+        router.primary_counts, route.primary.bincount(minlength=EXPERTS)
+    )
+    after = router.pair(ids, True)
+    assert torch.equal(after.primary, (logits + solved * 0.1).argmax(1))
+
+
 def test_restore_probe_rng_and_center_disabled_controller():
     torch.manual_seed(2)
     router = JointRouter(1.0, False, 10, 0xAB005CEF)

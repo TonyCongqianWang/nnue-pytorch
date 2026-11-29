@@ -12,7 +12,7 @@ from model.nnue import (
     NNUE,
     calculate_moe11_losses,
     calculate_sf_loss,
-    soft2_route_loss,
+    soft_route_loss,
 )
 from model.utils.serialize import NNUEReader, NNUEWriter, verify_moe11_lut
 
@@ -98,6 +98,37 @@ def test_centered_z_loss_penalizes_logit_growth_in_both_directions():
     assert loss > router_z_loss(logits / 2)
 
 
+def test_soft4_expected_cost_gradient_rewards_a_better_fourth_expert():
+    scores = torch.tensor([[0.0, -0.5, -1.0, -1.5]], requires_grad=True)
+    costs = torch.tensor([[0.004, 0.005, 0.006, 0.003]], requires_grad=True)
+    temperature = 0.75
+    route, probabilities = soft_route_loss(
+        scores, costs[:, :1], costs[:, 1:], torch.ones((1, 1)), temperature
+    )
+    expected = (probabilities * costs).sum()
+    torch.testing.assert_close(route, expected)
+    gradient, cost_gradient = torch.autograd.grad(
+        route, (scores, costs), allow_unused=True
+    )
+    torch.testing.assert_close(
+        gradient, probabilities * (costs - expected) / temperature
+    )
+    assert gradient[0, 3] < 0
+    assert cost_gradient is None
+
+
+def test_balance_recovery_squares_the_ema_ratio_before_clipping():
+    from model.modules.moe11_balance import routing_targets
+
+    target = torch.tensor([0.6, 0.4])
+    baseline = torch.tensor([1.0, 0.0])
+    ema = torch.tensor([0.8, 0.2])
+    # The second expert has half its target share and gets 0.85 shrinkage.
+    expected = torch.tensor([0.84, 0.34])
+    actual = routing_targets(baseline, target, ema, 0.4, 1.0, 0.0)
+    torch.testing.assert_close(actual, expected / expected.sum())
+
+
 def test_soft2_with_z_loss_learns_to_overcome_a_bias_gap_above_two():
     router = JointRouter(0.0, False, 11, 0xAB005CEF)
     context = torch.zeros(1, dtype=torch.long)
@@ -113,11 +144,11 @@ def test_soft2_with_z_loss_learns_to_overcome_a_bias_gap_above_two():
     costs = torch.full((EXPERTS, 1), 0.005)
     costs[1] = 0.0044
     for _ in range(400):
-        pair = router.pair(context, training=False)
-        loss, _ = soft2_route_loss(
+        pair = router.candidates(context, training=False)
+        loss, _ = soft_route_loss(
             pair.scores,
             costs[pair.primary],
-            costs[pair.challenger],
+            costs[pair.challengers.flatten()],
             torch.ones(1, 1),
             1.0,
         )
@@ -172,8 +203,8 @@ def test_pair_gradient_finite_difference_order_gauge_temperature_and_alpha():
         )
         bias = torch.tensor([0.9, 0.7], dtype=torch.double, requires_grad=True)
         pair = logits + bias.detach()
-        loss, p = soft2_route_loss(pair, costs_a, costs_b, weights, temperature)
-        swapped, _ = soft2_route_loss(
+        loss, p = soft_route_loss(pair, costs_a, costs_b, weights, temperature)
+        swapped, _ = soft_route_loss(
             pair.flip(1) + 64, costs_b, costs_a, weights, temperature
         )
         torch.testing.assert_close(loss, swapped)
@@ -198,10 +229,10 @@ def test_pair_gradient_finite_difference_order_gauge_temperature_and_alpha():
             assert a_grad is b_grad is bias_grad is None
             delta = torch.zeros_like(pair)
             delta[0, 1] = 1e-5
-            plus, _ = soft2_route_loss(
+            plus, _ = soft_route_loss(
                 pair + delta, costs_a, costs_b, weights, temperature
             )
-            minus, _ = soft2_route_loss(
+            minus, _ = soft_route_loss(
                 pair - delta, costs_a, costs_b, weights, temperature
             )
             torch.testing.assert_close(grad[0, 1], alpha * (plus - minus) / 2e-5)
@@ -240,10 +271,10 @@ def test_complete_stack_wins_where_a_single_layer_swap_loses():
         torch.cat([y_a, y_b, mixed]), torch.tensor([[1.0], [0.5], [2.5]])
     )
     scores = torch.tensor([[0.2, 0.1]], requires_grad=True)
-    good, _ = soft2_route_loss(
+    good, _ = soft_route_loss(
         scores, y_a.square(), y_b.square(), torch.ones_like(y_a), 1
     )
-    wrong, _ = soft2_route_loss(
+    wrong, _ = soft_route_loss(
         scores, y_a.square(), mixed.square(), torch.ones_like(y_a), 1
     )
     assert torch.autograd.grad(good, scores)[0][0, 1] < 0
@@ -281,9 +312,14 @@ def reference_stack(stacks, x, expert, qat):
 
 
 @pytest.mark.parametrize("qat", [False, True])
-def test_full_probe_reference_coverage_and_gradient_isolation(qat):
+@pytest.mark.parametrize("candidates", [2, 4])
+def test_full_probe_reference_coverage_and_gradient_isolation(qat, candidates):
     torch.manual_seed(8)
-    nnue = make_nnue(moe11_exploration=1.0, moe11_probe_chunk=7)
+    nnue = make_nnue(
+        moe11_candidates=candidates,
+        moe11_exploration=1.0 if candidates == 2 else 0.0,
+        moe11_probe_chunk=7,
+    )
     model = nnue.model
     stacks = model.layer_stacks
     with torch.no_grad():
@@ -315,8 +351,11 @@ def test_full_probe_reference_coverage_and_gradient_isolation(qat):
     [(ft_flags, ft)] = ft_calls
     assert ft_flags == (qat, qat)
     primary, challenger = prediction.route[:2]
-    assert (primary != challenger).all()
-    for offset, ids in zip(range(0, len(trace), 3), (primary, *challenger.split(7))):
+    assert (primary[:, None] != challenger).all()
+    assert challenger.shape == (len(primary), candidates - 1)
+    for offset, ids in zip(
+        range(0, len(trace), 3), (primary, *challenger.flatten().split(7))
+    ):
         assert [entry[0] for entry in trace[offset : offset + 3]] == [
             "fc0",
             "fc1",
@@ -329,21 +368,26 @@ def test_full_probe_reference_coverage_and_gradient_isolation(qat):
         model.router.primary_counts, primary.bincount(minlength=EXPERTS)
     )
     torch.testing.assert_close(
-        model.router.probe_counts, challenger.bincount(minlength=EXPERTS)
+        model.router.probe_counts, challenger.flatten().bincount(minlength=EXPERTS)
     )
     assert model.router.probe_step == 1
 
     for original, choices in (
         (prediction.primary, primary),
-        (prediction.challenger, challenger),
+        (prediction.challengers, challenger),
     ):
         ref = torch.cat(
             [
                 reference_stack(stacks, x[None], int(expert), qat)
-                for x, expert in zip(ft.detach(), choices)
+                for x, expert in zip(
+                    ft.detach().repeat_interleave(choices.numel() // len(ft), dim=0),
+                    choices.flatten(),
+                )
             ]
         )
-        torch.testing.assert_close(original, ref, atol=2e-6, rtol=1e-5)
+        torch.testing.assert_close(
+            original, ref.reshape_as(original), atol=2e-6, rtol=1e-5
+        )
 
     # Another challenger cannot change the hard prediction.
     before = model(*args, probe=True)
@@ -357,14 +401,11 @@ def test_full_probe_reference_coverage_and_gradient_isolation(qat):
     model.router.select = alternate
     after = model(*args, probe=True)
     torch.testing.assert_close(before.primary, after.primary, rtol=0, atol=0)
-    assert (before.challenger != after.challenger).any()
-    assert not prediction.challenger.requires_grad
+    assert (before.challengers != after.challengers).any()
+    assert not prediction.challengers.requires_grad
     assert model.router.probe_step == 1
-    assert (
-        model.router.primary_counts.sum()
-        == model.router.probe_counts.sum()
-        == len(primary)
-    )
+    assert model.router.primary_counts.sum() == len(primary)
+    assert model.router.probe_counts.sum() == len(primary) * (candidates - 1)
 
     main, total, _ = nnue.compute_losses(prediction, batch, 0)
     router = tuple(model.router.parameters())
@@ -394,7 +435,7 @@ def test_full_probe_reference_coverage_and_gradient_isolation(qat):
     # Isolate a new route objective to exclude a cancelling main-loss graph.
     _, route, _ = calculate_moe11_losses(
         prediction.primary * model.quantization.nnue2score,
-        prediction.challenger * model.quantization.nnue2score,
+        prediction.challengers * model.quantization.nnue2score,
         prediction.route.scores,
         batch[5],
         batch[4],
@@ -506,9 +547,12 @@ def test_master_reduction_and_jitter_once():
     )
 
 
-def test_pair_uses_batch_solve_snapshot_and_eval_uses_persistent_bias(monkeypatch):
+@pytest.mark.parametrize("candidates", [2, 4])
+def test_candidates_use_batch_solve_snapshot_and_eval_uses_persistent_bias(
+    monkeypatch, candidates
+):
     torch.manual_seed(46)
-    nnue = make_nnue(moe11_exploration=0.0)
+    nnue = make_nnue(moe11_candidates=candidates, moe11_exploration=0.0)
     router = nnue.model.router
     ids = make_batch()[-1]
     logits = router(ids).detach()
@@ -521,16 +565,16 @@ def test_pair_uses_batch_solve_snapshot_and_eval_uses_persistent_bias(monkeypatc
         return bias
 
     monkeypatch.setattr(router, "batch_bias", solve)
-    train = router.pair(ids, True)
+    train = router.candidates(ids, True)
     (scores, order) = (logits + bias).sort(dim=1, descending=True, stable=True)
     assert len(solves) == 1
     assert torch.equal(train.primary, order[:, 0])
-    assert torch.equal(train.challenger, order[:, 1])
-    torch.testing.assert_close(train.scores, scores[:, :2])
+    assert torch.equal(train.challengers, order[:, 1:candidates])
+    torch.testing.assert_close(train.scores, scores[:, :candidates])
     assert train.scores.requires_grad
     torch.testing.assert_close(router.bias, bias * 0.1)
     state = copy.deepcopy(router.state_dict())
-    validation = router.pair(ids, False)
+    validation = router.candidates(ids, False)
     assert len(solves) == 1
     assert torch.equal(validation.primary, router.inference_ids(ids))
     assert torch.equal(validation.disagreement, validation.primary != train.primary)
@@ -549,9 +593,11 @@ def test_persistent_dispatch_applies_solve_to_next_batch(monkeypatch):
     start_bias = router.bias.clone()
     solved = torch.linspace(-1, 1, EXPERTS)
     monkeypatch.setattr(router, "batch_bias", lambda _, **kwargs: solved)
-    route = router.pair(ids, True)
+    route = router.candidates(ids, True)
     expected = (logits + start_bias).argsort(dim=1, descending=True, stable=True)[:, :2]
-    assert torch.equal(torch.stack(route[:2], dim=1), expected)
+    assert torch.equal(
+        torch.cat((route.primary[:, None], route.challengers), dim=1), expected
+    )
     torch.testing.assert_close(route.scores, (logits + start_bias).gather(1, expected))
     assert not route.disagreement.any()
     torch.testing.assert_close(router.last_dispatch_bias, start_bias)
@@ -559,7 +605,7 @@ def test_persistent_dispatch_applies_solve_to_next_batch(monkeypatch):
     torch.testing.assert_close(
         router.primary_counts, route.primary.bincount(minlength=EXPERTS)
     )
-    after = router.pair(ids, True)
+    after = router.candidates(ids, True)
     assert torch.equal(after.primary, (logits + solved * 0.1).argmax(1))
 
 
@@ -568,16 +614,16 @@ def test_restore_probe_rng_and_center_disabled_controller():
     router = JointRouter(1.0, False, 10, 0xAB005CEF)
     ids = torch.arange(256) * 187
     router.bias.copy_(torch.linspace(-1, 1, EXPERTS) + 7)
-    router.pair(ids, True)
+    router.candidates(ids, True)
     state = copy.deepcopy(router.state_dict())
-    future = router.pair(ids, True)
+    future = router.candidates(ids, True)
     state["bias"].add_(3)
     state["last_dispatch_bias"].sub_(4)
     resumed = JointRouter(1.0, False, 0, 0xAB005CEF)
     resumed.load_state_dict(state)
-    got = resumed.pair(ids, True)
+    got = resumed.candidates(ids, True)
     assert torch.equal(got.primary, future.primary)
-    assert torch.equal(got.challenger, future.challenger)
+    assert torch.equal(got.challengers, future.challengers)
     torch.testing.assert_close(got.scores, future.scores)
     assert resumed.bias.mean().abs() < 1e-7
     assert resumed.last_dispatch_bias.mean().abs() < 1e-7
@@ -588,7 +634,7 @@ def test_restore_probe_rng_and_center_disabled_controller():
 
 def test_compile_parity_and_static_tensor_payload():
     torch.manual_seed(14)
-    eager = make_nnue(moe11_exploration=0.3, moe11_probe_chunk=11)
+    eager = make_nnue(moe11_candidates=4, moe11_exploration=0.0, moe11_probe_chunk=11)
     compiled = copy.deepcopy(eager)
     compiled.model = torch.compile(compiled.model, backend="aot_eager")
     compiled.enable_compiled_loss()

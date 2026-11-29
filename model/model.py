@@ -7,14 +7,14 @@ from torch import nn
 from .config import ModelConfig
 from .modules import ComposedFeatureTransformer, LayerStacks, get_feature_cls
 from .modules.layer_stacks import stack_count, stack_keys
-from .modules.moe11 import EXPERTS, LOADER_KEY, JointRouter, RoutePair, center
+from .modules.moe11 import EXPERTS, LOADER_KEY, JointRouter, RouteCandidates, center
 from .quantize import QuantizationManager
 
 
 class CandidatePredictions(NamedTuple):
     primary: torch.Tensor
-    challenger: torch.Tensor
-    route: RoutePair
+    challengers: torch.Tensor
+    route: RouteCandidates
 
 
 class NNUEModel(nn.Module):
@@ -58,6 +58,7 @@ class NNUEModel(nn.Module):
                 score_range=config.moe11_score_range,
                 bias_span=config.moe11_bias_span,
                 z_loss_weight=config.moe11_z_loss_weight,
+                num_candidates=config.moe11_candidates,
             )
             if config.moe11
             else None
@@ -174,29 +175,34 @@ class NNUEModel(nn.Module):
                 raise ValueError("An exported MOE11 LUT supports hard inference only")
             expert_id = self.route_lut[layer_stack_indices].long()
         elif probe:
-            route = self.router.pair(layer_stack_indices, update_routes)
+            route = self.router.candidates(layer_stack_indices, update_routes)
             weights = self.layer_stacks.prepare(fake_quantize_weights)
             primary = self.whole_stack(
                 ft, route.primary, fake_quantize_acts, fake_quantize_weights, weights
             )
             with torch.no_grad():
                 probe_weights = tuple((w.detach(), b.detach()) for w, b in weights)
-                challenger = torch.cat(
+                probe_count = route.challengers.shape[1]
+                probe_rows = route.challengers.flatten()
+                position_rows = torch.arange(
+                    len(ft), device=ft.device
+                ).repeat_interleave(probe_count)
+                challengers = torch.cat(
                     [
                         self.whole_stack(
-                            x,
+                            ft.detach()[positions],
                             ids,
                             fake_quantize_acts,
                             fake_quantize_weights,
                             probe_weights,
                         )
-                        for x, ids in zip(
-                            ft.detach().split(self.probe_chunk),
-                            route.challenger.split(self.probe_chunk),
+                        for positions, ids in zip(
+                            position_rows.split(self.probe_chunk),
+                            probe_rows.split(self.probe_chunk),
                         )
                     ]
-                )
-            return CandidatePredictions(primary, challenger, route)
+                ).reshape_as(route.challengers)
+            return CandidatePredictions(primary, challengers, route)
         else:
             expert_id = self.router.inference_ids(layer_stack_indices)
 

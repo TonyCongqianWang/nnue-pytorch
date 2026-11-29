@@ -64,8 +64,7 @@ def routing_targets(initial, rank_target, ema, strength, max_strength, smoothing
     power_target = torch.empty_like(rank_target)
     power_target[order] = rank_target
     smoothed = (1 - smoothing) * ema + smoothing / len(ema)
-    # g / (1 + g), with g = max(q / smoothed - 1, 0).
-    recovery = (1 - smoothed / power_target).clamp(0, 1)
+    recovery = (1 - (smoothed / power_target).square()).clamp(0, 1)
     shrinkage = strength + (max_strength - strength) * recovery
     requested = initial + shrinkage * (power_target - initial)
     normalization = requested.sum()

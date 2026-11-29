@@ -16,11 +16,13 @@ class ModelConfig(LayerStacksConfig):
     moe11: bool = False
     """Learn one joint route for 64 complete dense stacks."""
     moe11_alpha: float = 1.0
-    """Weight of the MOE11 pairwise routing loss."""
+    """Weight of the MOE11 candidate routing loss."""
     moe11_temperature: float = 1.0
-    """Temperature for the two biased dispatch scores."""
+    """Temperature for the biased candidate scores."""
+    moe11_candidates: int = 2
+    """Number of experts in the routing objective, including the hard primary."""
     moe11_exploration: float = 0.05
-    """Probability of probing a uniformly selected non-primary expert."""
+    """Probability of a uniform challenger in Soft2. Soft4 uses ranked candidates."""
     moe11_dispatch: Literal["batch", "persistent"] = "batch"
     """Use the batch solve for dispatch, or use the persistent bias with next-batch updates."""
     moe11_score_range: float = 0.0
@@ -53,6 +55,10 @@ class ModelConfig(LayerStacksConfig):
             raise ValueError("MOE11 alpha must be finite and nonnegative")
         if not math.isfinite(self.moe11_temperature) or self.moe11_temperature <= 0:
             raise ValueError("MOE11 temperature must be finite and positive")
+        if self.moe11_candidates not in (2, 4):
+            raise ValueError("MOE11 supports two or four candidates")
+        if self.moe11_candidates == 4 and self.moe11_exploration:
+            raise ValueError("Set MOE11 exploration to zero for deterministic Soft4")
         if not 0 <= self.moe11_exploration <= 1 or self.moe11_probe_chunk < 1:
             raise ValueError(
                 "Invalid MOE11 exploration probability or probe chunk size"

@@ -16,9 +16,9 @@ WING_STATES = 5
 CONTEXTS = MATERIAL_STATES**2 * KING_STATES * WING_STATES
 SCHEMA_HASH = 0x4D4F453B
 LOADER_KEY = "moe11"
-BALANCE_POWER = 0.4658379531227075
-BALANCE_STRENGTH = 0.30
-BALANCE_MAX_STRENGTH = 0.95
+BALANCE_POWER = 0.55
+BALANCE_STRENGTH = 0.40
+BALANCE_MAX_STRENGTH = 1.0
 TRAFFIC_DECAY = 0.90
 
 
@@ -62,9 +62,9 @@ def router_z_loss(logits: Tensor) -> Tensor:
     return ((z - floor) * (z + floor)).mean()
 
 
-class RoutePair(NamedTuple):
+class RouteCandidates(NamedTuple):
     primary: Tensor
-    challenger: Tensor
+    challengers: Tensor
     scores: Tensor
     forced: Tensor
     disagreement: Tensor
@@ -84,6 +84,7 @@ class JointRouter(nn.Module):
         score_range: float = 0.0,
         bias_span: float = 0.0,
         z_loss_weight: float = 1e-4,
+        num_candidates: int = 2,
     ):
         super().__init__()
         self.exploration = exploration
@@ -92,6 +93,7 @@ class JointRouter(nn.Module):
         self.score_range = score_range
         self.bias_span = bias_span
         self.z_loss_weight = z_loss_weight
+        self.num_candidates = num_candidates
         self.seed = seed
         self.feature_hash = feature_hash
         self.probe_step = 0
@@ -137,6 +139,8 @@ class JointRouter(nn.Module):
         if not hasattr(self, "bias_span"):
             self.bias_span = 4.0
             self.z_loss_weight = 0.0
+        if not hasattr(self, "num_candidates"):
+            self.num_candidates = 2
 
     def get_extra_state(self):
         return {
@@ -147,6 +151,7 @@ class JointRouter(nn.Module):
             "score_range": self.score_range,
             "bias_span": self.bias_span,
             "z_loss_weight": self.z_loss_weight,
+            "num_candidates": self.num_candidates,
         }
 
     def set_extra_state(self, state):
@@ -157,6 +162,7 @@ class JointRouter(nn.Module):
         self.score_range = state.get("score_range", 0.0)
         self.bias_span = state.get("bias_span", 4.0)
         self.z_loss_weight = state.get("z_loss_weight", 0.0)
+        self.num_candidates = state.get("num_candidates", 2)
 
     def _load_from_state_dict(self, *args, **kwargs):
         super()._load_from_state_dict(*args, **kwargs)
@@ -221,8 +227,12 @@ class JointRouter(nn.Module):
 
         scores = logits + dispatch
         primary = scores.argmax(dim=1)
-        runner_up = scores.scatter(1, primary[:, None], -torch.inf).argmax(dim=1)
-        if training:
+        remaining = scores.scatter(1, primary[:, None], -torch.inf)
+        if self.num_candidates == 2:
+            challengers = remaining.argmax(dim=1, keepdim=True)
+        else:
+            challengers = remaining.topk(self.num_candidates - 1, dim=1).indices
+        if training and self.num_candidates == 2 and self.exploration:
             distributed = dist.is_available() and dist.is_initialized()
             rank = dist.get_rank() if distributed else 0
             # A saved counter and base seed define a fresh stream per rank and
@@ -238,11 +248,13 @@ class JointRouter(nn.Module):
                 torch.rand(primary.shape, device=primary.device, generator=generator)
                 < self.exploration
             )
-            challenger = torch.where(explore, random_id, runner_up)
+            challengers = torch.where(explore[:, None], random_id[:, None], challengers)
+        if training:
             counts = torch.zeros_like(self.primary_counts).repeat(2, 1)
             counts[0].scatter_add_(0, primary, torch.ones_like(primary))
-            counts[1].scatter_add_(0, challenger, torch.ones_like(challenger))
-            if distributed:
+            probes = challengers.flatten()
+            counts[1].scatter_add_(0, probes, torch.ones_like(probes))
+            if dist.is_available() and dist.is_initialized():
                 dist.all_reduce(counts)
             self.primary_counts.add_(counts[0])
             self.probe_counts.add_(counts[1])
@@ -255,29 +267,27 @@ class JointRouter(nn.Module):
             self.last_dispatch_bias.copy_(dispatch)
             self.bias.copy_(center(persistent.lerp(solved, 0.1)))
             self.probe_step += 1
-        else:
-            challenger = runner_up
         forced = primary != logits.argmax(dim=1)
         disagreement = (
             logits + (persistent if training else self.last_dispatch_bias)
         ).argmax(dim=1) != primary
         return (
-            torch.stack((primary, challenger), dim=-1),
+            torch.cat((primary[:, None], challengers), dim=1),
             dispatch,
             forced,
             disagreement,
         )
 
-    def pair(self, context_id: Tensor, training: bool) -> RoutePair:
+    def candidates(self, context_id: Tensor, training: bool) -> RouteCandidates:
         raw = self.raw_logits(context_id)
         logits = self.dispatch_logits(raw)
         ids, dispatch, forced, disagreement = self.select(logits.detach(), training)
         selected_scores = logits.gather(1, ids) + dispatch[ids]
         detached = raw.detach()
         span = (detached.amax(dim=-1) - detached.amin(dim=-1)).mean()
-        return RoutePair(
+        return RouteCandidates(
             ids[:, 0],
-            ids[:, 1],
+            ids[:, 1:],
             selected_scores,
             forced,
             disagreement,

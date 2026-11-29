@@ -25,47 +25,49 @@ relative pawn bands and six heavy-material categories. The FP32 router combines
 learned field embeddings into a linear term and a ReLU interaction for each
 expert. Its parameters use the base AdamW learning rate with zero weight decay.
 
-The feature transformer runs once. The primary and challenger each execute
+The feature transformer runs once. The primary and each challenger execute
 their own complete stack with the same QAT flags and prepared weight values.
-The primary prediction is hard. The challenger runs under `no_grad` on detached
-FT activations and detached weights. Probe chunks cap transient allocations;
+The primary prediction is hard. Challengers run under `no_grad` on detached
+FT activations and detached weights. Probe chunks cap transient allocations.
 the default is 8,192 rows per chunk and every row is evaluated. CPU fallback
 calculates the stacked affine rows and gathers the chosen rows at each layer.
 The grouped CUDA kernel is selected by the existing dispatcher when applicable.
 
-For the selected experts `a` and `b`, both losses use one draw of lambda and one
-set of targets and sample weights. Each prediction gets its own QP asymmetry
+All selected experts share one draw of lambda and one set of targets and
+sample weights. Each prediction gets its own QP asymmetry
 calculation. The master reduction gives `L_main = sum(w * ell_a) / sum(w)`.
-The routing loss is the weighted mean of the two detached task costs under
-`softmax((logits + detached_dispatch_bias)[a,b] / T)`. In each example the
-derivative on the challenger logit is
+The routing loss is the weighted mean of the expected detached task cost under
+`softmax((logits + detached_dispatch_bias)[candidates] / T)`. In each example
+the derivative on the score of candidate `i` is
 
 ```
-(w / sum(w)) * p_a * p_b * (ell_b - ell_a) / T
+(w / sum(w)) * p_i * (ell_i - sum_j(p_j * ell_j)) / T
 ```
 
-The primary logit receives the opposite derivative. `alpha` scales the pair
-surrogate. A separate z-loss acts on the full row of raw router logits. For
+`alpha` scales the routing surrogate. A separate z-loss acts on the full row of
+raw router logits. For
 each position, subtract the mean logit, compute the log-sum-exp, square it,
 and subtract the constant `log(64)^2` so a uniform row has zero z-loss.
 Centering makes the penalty sensitive to growth in relative logits even when
 the router can shift the whole row. The mean z-loss has weight `0.0001` in the
-training objective. Setting `alpha=0` switches off the pair preference
+training objective. Setting `alpha=0` switches off the preference
 gradient while keeping the z-loss at its configured weight.
 
-`L_main` trains the FT, shared FC0 factorizer and primary expert. The pair
-surrogate and z-loss train the router. DDP receives both predictions, the
-selected live score pair and the z-loss from its wrapped forward. Loss
+`L_main` trains the FT, shared FC0 factorizer and primary expert. The routing
+surrogate and z-loss train the router. DDP receives the predictions, live
+candidate scores and the z-loss from its wrapped forward. Loss
 normalization follows master's per-rank reduction and DDP gradient averaging.
 
 ## Dispatch and export
 
 Four detached quantile sweeps solve one bias per training batch, using rank-zero
-gather and broadcast for DDP. The controller uses the active MoE10 recipe's
-EMA-ranked power target (exponent 0.465838), strength 0.30, maximum recovery
-strength 0.95, and smoothing 0.01. Fresh runs disable both hard span caps with
-`--moe11-score-range 0` and `--moe11-bias-span 0`. Hard dispatch and the Soft2
-pair probabilities use the same raw logits plus the solved bias. The
+gather and broadcast for DDP. The EMA-ranked power target uses exponent 0.55.
+With smoothed EMA share `e` and power target `q`, the fraction of the gap
+from the current batch share to the target is
+`0.40 + 0.60 * clamp(1 - (e / q)^2, 0, 1)`. EMA smoothing mixes in 0.01 uniform
+traffic. Fresh runs disable both hard span caps with
+`--moe11-score-range 0` and `--moe11-bias-span 0`. Hard dispatch and the
+candidate probabilities use the same raw logits plus the solved bias. The
 persistent inference bias moves 10% toward the solved bias. The bias-corrected
 traffic EMA uses decay 0.90 and the global actual primary share. Both biases
 are centered, including at restore. Older checkpoints restore the score
@@ -73,18 +75,20 @@ transform they were saved with, the historical 4.0 bias span cap, and zero
 z-loss when those newer settings are absent.
 Real primary and probe counts are kept separately. The optional
 `--moe11-dispatch=persistent` ablation uses the pre-update persistent bias
-for the primary and pair probabilities. It still solves the batch and updates
+for the primary and candidate probabilities. It still solves the batch and updates
 the persistent bias for the next batch.
 
-The default challenger is the biased runner-up. An independent 5% draw
-chooses uniformly among the other 63 experts instead. The argument defaults
-are `alpha=1` and `T=1`. The checkpoint saves the probe seed and step counter,
+The nettest recipe uses `--moe11-candidates 4`, `--moe11-exploration 0`,
+`alpha=1.4` and `T=0.75`. Soft4 probes the next three experts in biased score
+order. The trainer's default Soft2 uses one challenger with an optional
+uniform probe rate, `alpha=1` and `T=1`. The checkpoint saves the candidate
+count, probe seed and step counter,
 the routing and feature identities, controller buffers and traffic, and the
 optimizer. The trainer saves rank-local torch RNG and lambda jitter for
 same-world-size replay.
 
 Validation selects its hard primary using the frozen persistent bias and
-runs a deterministic runner-up for diagnostics. A fixed sample from the
+runs deterministic challengers for diagnostics. A fixed sample from the
 first validation batch is also evaluated under a read-only batch solve and
 the frozen bias. This logs the dispatch gap and churn on the same positions.
 Model selection uses hard-primary task loss.
@@ -178,7 +182,8 @@ test against the default net is still needed for an Elo comparison.
 ## Routing logs and artifacts
 
 Each validation prints the actual frozen-route utilization across all ranks,
-including separate counts for game and search-tree positions. Recent primary
+including separate counts for game and search-tree positions and the lowest
+share and expert ID for validation, recent training, and the EMA. Recent primary
 exposure is the change in real training counts since the previous validation
 or checkpoint restore. The controller's EMA is retained as a separate column
 in the final table.
@@ -186,7 +191,10 @@ in the final table.
 The stage run directory contains four small files. `routing-history.csv`
 records one row per validation step with traffic health, pair and regret
 signals, and the latest training router gradient, learning rate, and lambda
-when available. `routing-settings.json` records the training configuration
+when available. Soft4 adds best-of-four versus best-of-two regret improvement,
+softmax mass on the extra probes, and their score gaps. The sample gap
+percentiles come from the first 512 positions of the first validation batch
+per rank and are averaged across ranks. `routing-settings.json` records the training configuration
 and effective runtime. `final-routing.csv` gives one row per expert with
 training primary and probe counts, recent exposure, validation traffic and
 weighted positive regret conditional on primary dispatch, persistent bias,
@@ -198,8 +206,9 @@ validation at the final step, or evaluates up to eight validation batches
 per rank for a final sample if needed. Unavailable validation cells are
 left blank.
 
-The original nettest branch `codex/moe11` runs a fresh 50-epoch stage using the
-opening of the full recipe's schedule. It publishes the four small files alongside the net
+The original nettest branch `codex/moe11` runs a fresh 50-epoch stage, then
+resumes its checkpoint with a cumulative limit of 200 epochs. Each stage
+has one repetition and uses the full recipe's schedule. It publishes the four small files alongside the net
 and prints their download links. Attempts that return control to nettest
 can publish reports already written even if training is incomplete.
 
@@ -210,11 +219,10 @@ epoch 10 to 10.65 at epoch 50, and pair saturation grew from 16.3% to 82.1%.
 A local stress replay used the downloaded assignments and biases, plus
 constructed logits because checkpoint router scores were unavailable. It
 reproduced all nine starved experts with the old controller and recovered all
-nine with the restored controller and temporary score cap. That cap could
-pin the Soft2 margin, so the fresh recipe uses the restored controller and a
-z-loss with both hard caps disabled. Validation logs the raw logit span,
-persistent bias span, pair saturation, and raw and weighted z-loss. A fresh
-50-epoch run is needed to measure the longer training dynamics.
+nine with the restored controller and temporary score cap. The subsequent
+Soft2 run used z-loss and disabled both hard caps. Validation logs the raw
+logit span, persistent bias span, pair saturation, and raw and weighted
+z-loss. The Soft4 recipe retains z-loss and both disabled caps.
 
 ## Reproduce the checks
 

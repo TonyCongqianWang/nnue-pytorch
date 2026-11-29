@@ -17,7 +17,7 @@ def ddp_worker(rank, store, checkpoint):
     try:
 
         def create_trainer():
-            model = make_nnue(moe11_exploration=1.0)
+            model = make_nnue(moe11_candidates=4, moe11_exploration=0.0)
             optimizer, schedulers = model.configure_optimizers()
             if isinstance(optimizer, list):
                 (optimizer,) = optimizer
@@ -57,7 +57,8 @@ def ddp_worker(rank, store, checkpoint):
         run(trainer, 2)
         assert any(not torch.equal(p, q) for p, q in zip(router.parameters(), initial))
         assert router.probe_step == 2
-        assert router.primary_counts.sum() == router.probe_counts.sum() == 2 * 2 * 23
+        assert router.primary_counts.sum() == 2 * 2 * 23
+        assert router.probe_counts.sum() == 3 * router.primary_counts.sum()
         for buffer in [
             router.bias,
             router.last_dispatch_bias,
@@ -98,7 +99,8 @@ def ddp_worker(rank, store, checkpoint):
         _, scope, observed, regret = new.routing_diagnostics.latest
         assert scope == "scheduled"
         torch.testing.assert_close(observed[:2], expected)
-        assert observed[2].sum() == expected.sum() == 46
+        assert observed[2].sum() == 3 * expected.sum()
+        assert expected.sum() == 46
         assert (regret[1] > 0).sum() == (expected.sum(dim=0) > 0).sum()
         torch.testing.assert_close(exposure, resumed_router.primary_counts)
         if rank == 0:
@@ -106,6 +108,9 @@ def ddp_worker(rank, store, checkpoint):
                 [row] = csv.DictReader(f)
             assert row["positions"] == "46"
             assert int(row["search_tree_positions"]) == expected[1].sum()
+            assert float(row["val_best_of_four_gain"]) >= 0.0
+            assert float(row["val_sample_rank_4_gap_p95"]) >= 0.0
+            assert 0 <= int(row["val_min_expert"]) < 64
     finally:
         dist.destroy_process_group()
 

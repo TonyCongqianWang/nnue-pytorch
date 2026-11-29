@@ -96,20 +96,24 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
     return weighted_mean(unreduced_sf_loss(scorenet, target, loss_params), weights)
 
 
-def soft2_route_loss(pair_scores, primary_loss, challenger_loss, weights, temperature):
+def soft_route_loss(
+    candidate_scores, primary_loss, challenger_loss, weights, temperature
+):
     primary_cost = primary_loss.detach()
     advantage = challenger_loss.detach() - primary_cost
     # Shift before dividing to keep the winning score finite even at small T.
-    shifted = pair_scores - pair_scores.amax(dim=1, keepdim=True).detach()
+    shifted = candidate_scores - candidate_scores.amax(dim=1, keepdim=True).detach()
     probabilities = (shifted / temperature).softmax(dim=1)
-    expected_cost = primary_cost + probabilities[:, 1:] * advantage
+    expected_cost = primary_cost + (probabilities[:, 1:] * advantage).sum(
+        1, keepdim=True
+    )
     return weighted_mean(expected_cost, weights), probabilities
 
 
 def calculate_moe11_losses(
     primary,
     challenger,
-    pair_scores,
+    candidate_scores,
     score,
     outcome,
     loss_params,
@@ -123,12 +127,16 @@ def calculate_moe11_losses(
     primary_cost = unreduced_sf_loss(primary.float(), target, loss_params)
     challenger_cost = unreduced_sf_loss(challenger.float(), target, loss_params)
     main = weighted_mean(primary_cost, weights)
-    route, probabilities = soft2_route_loss(
-        pair_scores, primary_cost, challenger_cost, weights, temperature
+    route, probabilities = soft_route_loss(
+        candidate_scores, primary_cost, challenger_cost, weights, temperature
     )
     with torch.no_grad():
-        advantage = primary_cost.detach() - challenger_cost
-        pair_signal = probabilities[:, :1] * probabilities[:, 1:]
+        advantage = primary_cost.detach() - challenger_cost[:, :1]
+        margin = candidate_scores[:, 0] - candidate_scores[:, 1]
+        # Keep the two-candidate diagnostics comparable with Soft2 runs.
+        top_two = probabilities[:, :2]
+        pair_probabilities = top_two / top_two.sum(dim=1, keepdim=True)
+        pair_signal = pair_probabilities[:, :1] * pair_probabilities[:, 1:]
         metrics = {
             "main_loss": main.detach(),
             "route_loss": route.detach(),
@@ -137,17 +145,46 @@ def calculate_moe11_losses(
             "positive_regret": weighted_mean(advantage.clamp_min(0), weights),
             "challenger_advantage": weighted_mean(advantage, weights),
             "probability_weighted_advantage": weighted_mean(
-                probabilities[:, 1:] * advantage, weights
+                pair_probabilities[:, 1:] * advantage, weights
             ),
             "pair_signal": pair_signal.mean(),
             "pair_saturation": (pair_signal < 1e-3).float().mean(),
-            "score_margin": (pair_scores[:, 0] - pair_scores[:, 1]).mean(),
+            "score_margin": margin.mean(),
             "nonfinite_fraction": (
-                ~torch.isfinite(advantage) | ~torch.isfinite(pair_signal)
+                (
+                    ~torch.isfinite(challenger_cost)
+                    | ~torch.isfinite(probabilities[:, 1:])
+                ).any(dim=1, keepdim=True)
+                | ~torch.isfinite(primary_cost)
             )
             .float()
             .mean(),
         }
+        if candidate_scores.shape[1] == 4:
+            best_challenger = challenger_cost.amin(dim=1, keepdim=True)
+            best_advantage = primary_cost - best_challenger
+            top_two_cost = torch.minimum(primary_cost, challenger_cost[:, :1])
+            extra_wins = challenger_cost[:, 1:] < primary_cost
+            metrics.update(
+                best_challenger_win_rate=(best_advantage > 0).float().mean(),
+                best_challenger_positive_regret=weighted_mean(
+                    best_advantage.clamp_min(0), weights
+                ),
+                best_of_four_gain=weighted_mean(
+                    (top_two_cost - best_challenger).clamp_min(0), weights
+                ),
+                rank_3_score_gap=(
+                    candidate_scores[:, 0] - candidate_scores[:, 2]
+                ).mean(),
+                rank_4_score_gap=(
+                    candidate_scores[:, 0] - candidate_scores[:, 3]
+                ).mean(),
+                extra_probe_mass=probabilities[:, 2:].sum(dim=1).mean(),
+                extra_probe_win_rate=extra_wins.any(dim=1).float().mean(),
+                extra_probe_win_mass=(probabilities[:, 2:] * extra_wins)
+                .sum(dim=1)
+                .mean(),
+            )
         if validation_primary is not None:
             positive_regret = weights * advantage.clamp_min(0)
             # Sum weighted regret and its denominator by frozen primary.
@@ -484,7 +521,7 @@ class NNUE(nn.Module):
             game_or_tree = primary + (batch[4].flatten() > 1).long() * EXPERTS
             counts = primary.new_zeros(3 * EXPERTS)
             indices = torch.cat(
-                (game_or_tree, predictions.route.challenger + 2 * EXPERTS)
+                (game_or_tree, predictions.route.challengers.flatten() + 2 * EXPERTS)
             )
             counts.scatter_add_(0, indices, torch.ones_like(indices))
             outputs["routing_traffic"] = (
@@ -494,6 +531,18 @@ class NNUE(nn.Module):
         if metrics and self._check_routing_sample:
             self._check_routing_sample = False
             metrics.update(self.routing_sample_metrics(batch, global_step))
+            scores = predictions.route.scores
+            if scores.shape[1] == 4:
+                sample_gaps = scores[:512, :1] - scores[:512, 2:]
+                p50, p95 = torch.quantile(
+                    sample_gaps, scores.new_tensor([0.5, 0.95]), dim=0
+                )
+                metrics.update(
+                    sample_rank_3_gap_p50=p50[0],
+                    sample_rank_3_gap_p95=p95[0],
+                    sample_rank_4_gap_p50=p50[1],
+                    sample_rank_4_gap_p95=p95[1],
+                )
         return outputs
 
     @torch.no_grad()
@@ -601,7 +650,7 @@ class NNUE(nn.Module):
             mc = self.config.model_config
             main, route, metrics = self._moe11_loss_fn(
                 scorenet,
-                prediction.challenger * scale,
+                prediction.challengers * scale,
                 prediction.route.scores,
                 score,
                 outcome,

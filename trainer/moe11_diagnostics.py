@@ -14,12 +14,15 @@ from model.utils.moe11_profile import routing_profile
 def traffic_health(values):
     total = sum(values)
     shares = [value / total for value in values] if total else []
+    min_expert = min(range(len(shares)), key=shares.__getitem__) if shares else None
     return {
         "active": sum(value > 0 for value in values),
         "effective_experts": math.exp(-sum(p * math.log(p) for p in shares if p))
         if shares
         else 0.0,
         "max_share": max(shares, default=0.0),
+        "min_share": shares[min_expert] if min_expert is not None else 0.0,
+        "min_expert": min_expert,
         "below_10pct_uniform": sum(p * len(values) < 0.1 for p in shares),
     }
 
@@ -88,6 +91,7 @@ class RoutingDiagnostics:
         window_start, recent = self.latest_train_window
         val_health = traffic_health(primary)
         recent_health = traffic_health(recent)
+        ema_health = traffic_health(self.router.traffic_ema.tolist())
         sample_size = sum(primary)
         lowest = sorted(range(len(primary)), key=primary.__getitem__)[:5]
         low_summary = ", ".join(f"{i}={primary[i]}" for i in lowest)
@@ -97,10 +101,13 @@ class RoutingDiagnostics:
             f"active={val_health['active']}/{len(primary)} "
             f"effective={val_health['effective_experts']:.1f} "
             f"busiest={val_health['max_share']:.2%} "
+            f"least_busy={val_health['min_share']:.4%}(E{val_health['min_expert']}) "
             f"below_10pct_uniform={val_health['below_10pct_uniform']} "
             f"recent_train_n={sum(recent):,} "
             f"recent_train_effective={recent_health['effective_experts']:.1f} "
             f"recent_train_busiest={recent_health['max_share']:.2%} "
+            f"recent_train_least_busy={recent_health['min_share']:.4%}(E{recent_health['min_expert']}) "
+            f"ema_least_busy={ema_health['min_share']:.4%}(E{ema_health['min_expert']}) "
             f"least_used=[{low_summary}]",
             flush=True,
         )
@@ -124,6 +131,26 @@ class RoutingDiagnostics:
             )
         if signal:
             print(f"[MOE11 validation signal] {', '.join(signal)}", flush=True)
+        if "best_of_four_gain" in metrics:
+            print(
+                "[MOE11 Soft4] "
+                + ", ".join(
+                    f"{name}={metrics[name]:.5g}"
+                    for name in (
+                        "best_challenger_win_rate",
+                        "best_of_four_gain",
+                        "rank_3_score_gap",
+                        "rank_4_score_gap",
+                        "sample_rank_3_gap_p95",
+                        "sample_rank_4_gap_p95",
+                        "extra_probe_mass",
+                        "extra_probe_win_rate",
+                        "extra_probe_win_mass",
+                    )
+                    if name in metrics
+                ),
+                flush=True,
+            )
         solver_metrics = {}
         if self.router.balance and self.router.probe_step:
             target = self.router.last_requested_traffic
@@ -155,6 +182,8 @@ class RoutingDiagnostics:
             **solver_metrics,
             **{f"val_{k}": v for k, v in val_health.items()},
             **{f"recent_train_{k}": v for k, v in recent_health.items()},
+            "train_ema_min_share": ema_health["min_share"],
+            "train_ema_min_expert": ema_health["min_expert"],
             **{f"val_{k}": v for k, v in metrics.items()},
             **{f"train_last_{k}": v for k, v in self.train_metrics.items()},
         }

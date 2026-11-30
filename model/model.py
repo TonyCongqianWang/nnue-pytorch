@@ -59,6 +59,9 @@ class NNUEModel(nn.Module):
                 bias_span=config.moe11_bias_span,
                 z_loss_weight=config.moe11_z_loss_weight,
                 num_candidates=config.moe11_candidates,
+                balance_source=config.moe11_balance_source,
+                bias_decay=config.moe11_bias_decay,
+                soft_bias=config.moe11_soft_bias,
             )
             if config.moe11
             else None
@@ -147,6 +150,30 @@ class NNUEModel(nn.Module):
             ft, expert_id, fake_quantize_acts, fake_quantize_weights, prepared
         )
 
+    @torch.no_grad()
+    def probe_stacks(
+        self, ft, expert_ids, fake_quantize_acts, fake_quantize_weights, weights
+    ):
+        probe_weights = tuple((w.detach(), b.detach()) for w, b in weights)
+        position_rows = torch.arange(len(ft), device=ft.device).repeat_interleave(
+            expert_ids.shape[1]
+        )
+        return torch.cat(
+            [
+                self.whole_stack(
+                    ft.detach()[positions],
+                    ids,
+                    fake_quantize_acts,
+                    fake_quantize_weights,
+                    probe_weights,
+                )
+                for positions, ids in zip(
+                    position_rows.split(self.probe_chunk),
+                    expert_ids.flatten().split(self.probe_chunk),
+                )
+            ]
+        ).reshape_as(expert_ids)
+
     def forward(
         self,
         us: torch.Tensor,
@@ -180,28 +207,13 @@ class NNUEModel(nn.Module):
             primary = self.whole_stack(
                 ft, route.primary, fake_quantize_acts, fake_quantize_weights, weights
             )
-            with torch.no_grad():
-                probe_weights = tuple((w.detach(), b.detach()) for w, b in weights)
-                probe_count = route.challengers.shape[1]
-                probe_rows = route.challengers.flatten()
-                position_rows = torch.arange(
-                    len(ft), device=ft.device
-                ).repeat_interleave(probe_count)
-                challengers = torch.cat(
-                    [
-                        self.whole_stack(
-                            ft.detach()[positions],
-                            ids,
-                            fake_quantize_acts,
-                            fake_quantize_weights,
-                            probe_weights,
-                        )
-                        for positions, ids in zip(
-                            position_rows.split(self.probe_chunk),
-                            probe_rows.split(self.probe_chunk),
-                        )
-                    ]
-                ).reshape_as(route.challengers)
+            challengers = self.probe_stacks(
+                ft,
+                route.challengers,
+                fake_quantize_acts,
+                fake_quantize_weights,
+                weights,
+            )
             return CandidatePredictions(primary, challengers, route)
         else:
             expert_id = self.router.inference_ids(layer_stack_indices)

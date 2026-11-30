@@ -129,6 +129,68 @@ def test_balance_recovery_squares_the_ema_ratio_before_clipping():
     torch.testing.assert_close(actual, expected / expected.sum())
 
 
+def test_batch_targets_use_unsmoothed_linear_traffic_and_ignore_ema():
+    from model.modules.moe11_balance import routing_targets
+
+    baseline = torch.tensor([0.15, 0.85, 0.0])
+    rank_target = torch.tensor([0.60, 0.30, 0.10])
+    # Expert 0 is at half its target, expert 1 is above target, and expert 2 is idle.
+    requested = torch.tensor([0.255, 0.75, 0.10])
+    for ema in (torch.tensor([0.9, 0.0, 0.1]), torch.tensor([0.1, 0.2, 0.7])):
+        actual = routing_targets(
+            baseline, rank_target, ema, 0.4, 1.0, 0.01, from_batch=True
+        )
+        torch.testing.assert_close(actual, requested / requested.sum())
+
+
+def test_batch_controller_decays_before_solve_and_scores_with_prior_bias(monkeypatch):
+    from model.modules import moe11
+
+    router = JointRouter(
+        0.0,
+        True,
+        11,
+        0xAB005CEF,
+        num_candidates=4,
+        balance_source="batch",
+        bias_decay=0.998,
+        soft_bias="persistent",
+    )
+    prior = torch.linspace(0.6, -0.6, EXPERTS)
+    router.bias.copy_(prior)
+    starting_bias = moe11.center(prior) * 0.998
+    logits = torch.linspace(1.0, -1.0, EXPERTS).repeat(3, 1).requires_grad_()
+    solved = torch.zeros(EXPERTS)
+    solved[7] = 3.0
+    solved = moe11.center(solved)
+
+    def solve(scores, bias, target, ema, strength, maximum, span, *, from_batch):
+        assert from_batch and (strength, maximum, span) == (0.4, 1.0, 0.0)
+        assert not scores.requires_grad
+        torch.testing.assert_close(bias, starting_bias)
+        return solved, target, target
+
+    monkeypatch.setattr(moe11, "gather_and_solve", solve)
+    monkeypatch.setattr(router, "raw_logits", lambda _: logits)
+    context = torch.arange(len(logits))
+    route = router.candidates(context, training=True)
+    ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
+    assert route.disagreement.all() and (route.primary == 7).all()
+    torch.testing.assert_close(ids, (logits + solved).argsort(descending=True)[:, :4])
+    torch.testing.assert_close(route.scores, (logits + starting_bias).gather(1, ids))
+    assert route.scores.requires_grad
+    torch.testing.assert_close(
+        router.bias, moe11.center(starting_bias.lerp(solved, 0.1))
+    )
+    torch.testing.assert_close(router.last_starting_bias, starting_bias)
+    torch.testing.assert_close(router.last_solved_bias, solved)
+
+    validation = router.candidates(context, training=False)
+    ids = torch.cat((validation.primary[:, None], validation.challengers), dim=1)
+    torch.testing.assert_close(validation.primary, router.inference_ids(context))
+    torch.testing.assert_close(validation.scores, (logits + router.bias).gather(1, ids))
+
+
 def test_soft2_with_z_loss_learns_to_overcome_a_bias_gap_above_two():
     router = JointRouter(0.0, False, 11, 0xAB005CEF)
     context = torch.zeros(1, dtype=torch.long)

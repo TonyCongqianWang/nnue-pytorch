@@ -85,6 +85,9 @@ class JointRouter(nn.Module):
         bias_span: float = 0.0,
         z_loss_weight: float = 1e-4,
         num_candidates: int = 2,
+        balance_source: str = "ema",
+        bias_decay: float = 1.0,
+        soft_bias: str = "dispatch",
     ):
         super().__init__()
         self.exploration = exploration
@@ -94,6 +97,9 @@ class JointRouter(nn.Module):
         self.bias_span = bias_span
         self.z_loss_weight = z_loss_weight
         self.num_candidates = num_candidates
+        self.balance_source = balance_source
+        self.bias_decay = bias_decay
+        self.soft_bias = soft_bias
         self.seed = seed
         self.feature_hash = feature_hash
         self.probe_step = 0
@@ -113,6 +119,7 @@ class JointRouter(nn.Module):
             "uniform", torch.full((EXPERTS,), 1 / EXPERTS), persistent=False
         )
         self._init_controller_diagnostics()
+        self._init_bias_diagnostics()
         self.register_buffer("traffic_ema", self.uniform.clone())
         self.register_buffer("primary_counts", torch.zeros(EXPERTS, dtype=torch.int64))
         self.register_buffer("probe_counts", torch.zeros_like(self.primary_counts))
@@ -131,6 +138,14 @@ class JointRouter(nn.Module):
         ):
             self.register_buffer(name, self.uniform.clone(), persistent=False)
 
+    def _init_bias_diagnostics(self):
+        self.register_buffer(
+            "last_starting_bias", torch.zeros_like(self.bias), persistent=False
+        )
+        self.register_buffer(
+            "last_solved_bias", torch.zeros_like(self.bias), persistent=False
+        )
+
     def __setstate__(self, state):
         super().__setstate__(state)
         if not hasattr(self, "score_range"):
@@ -141,6 +156,11 @@ class JointRouter(nn.Module):
             self.z_loss_weight = 0.0
         if not hasattr(self, "num_candidates"):
             self.num_candidates = 2
+        if not hasattr(self, "balance_source"):
+            self.balance_source = "ema"
+            self.bias_decay = 1.0
+            self.soft_bias = "dispatch"
+            self._init_bias_diagnostics()
 
     def get_extra_state(self):
         return {
@@ -152,6 +172,9 @@ class JointRouter(nn.Module):
             "bias_span": self.bias_span,
             "z_loss_weight": self.z_loss_weight,
             "num_candidates": self.num_candidates,
+            "balance_source": self.balance_source,
+            "bias_decay": self.bias_decay,
+            "soft_bias": self.soft_bias,
         }
 
     def set_extra_state(self, state):
@@ -163,6 +186,9 @@ class JointRouter(nn.Module):
         self.bias_span = state.get("bias_span", 4.0)
         self.z_loss_weight = state.get("z_loss_weight", 0.0)
         self.num_candidates = state.get("num_candidates", 2)
+        self.balance_source = state.get("balance_source", "ema")
+        self.bias_decay = state.get("bias_decay", 1.0)
+        self.soft_bias = state.get("soft_bias", "dispatch")
 
     def _load_from_state_dict(self, *args, **kwargs):
         super()._load_from_state_dict(*args, **kwargs)
@@ -195,9 +221,12 @@ class JointRouter(nn.Module):
     def inference_ids(self, context_id: Tensor) -> Tensor:
         return (self(context_id) + center(self.bias.detach())).argmax(dim=-1)
 
+    def starting_bias(self) -> Tensor:
+        return center(self.bias.detach()) * self.bias_decay
+
     @torch.no_grad()
     def batch_bias(self, logits: Tensor, *, record: bool = False) -> Tensor:
-        persistent = center(self.bias)
+        persistent = self.starting_bias()
         if not self.balance:
             return persistent
         solved, baseline, target = gather_and_solve(
@@ -208,6 +237,7 @@ class JointRouter(nn.Module):
             BALANCE_STRENGTH,
             BALANCE_MAX_STRENGTH,
             self.bias_span,
+            from_batch=self.balance_source == "batch",
         )
         if record:
             self.last_baseline_traffic.copy_(baseline)
@@ -217,7 +247,7 @@ class JointRouter(nn.Module):
     @torch.compiler.disable
     @torch.no_grad()
     def select(self, logits: Tensor, training: bool):
-        persistent = center(self.bias)
+        persistent = self.starting_bias() if training else center(self.bias)
         solved = (
             self.batch_bias(logits, record=True)
             if training and self.balance
@@ -265,6 +295,8 @@ class JointRouter(nn.Module):
             gain = (1 - TRAFFIC_DECAY) / (1 - TRAFFIC_DECAY**step)
             self.traffic_ema.lerp_(traffic, gain)
             self.last_dispatch_bias.copy_(dispatch)
+            self.last_starting_bias.copy_(persistent)
+            self.last_solved_bias.copy_(solved)
             self.bias.copy_(center(persistent.lerp(solved, 0.1)))
             self.probe_step += 1
         forced = primary != logits.argmax(dim=1)
@@ -281,8 +313,15 @@ class JointRouter(nn.Module):
     def candidates(self, context_id: Tensor, training: bool) -> RouteCandidates:
         raw = self.raw_logits(context_id)
         logits = self.dispatch_logits(raw)
+        # Selection updates the persistent buffer after collecting training traffic.
+        soft_bias = (
+            self.starting_bias()
+            if training and self.soft_bias == "persistent"
+            else None
+        )
         ids, dispatch, forced, disagreement = self.select(logits.detach(), training)
-        selected_scores = logits.gather(1, ids) + dispatch[ids]
+        score_bias = dispatch if soft_bias is None else soft_bias
+        selected_scores = logits.gather(1, ids) + score_bias[ids]
         detached = raw.detach()
         span = (detached.amax(dim=-1) - detached.amin(dim=-1)).mean()
         return RouteCandidates(

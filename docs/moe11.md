@@ -78,6 +78,17 @@ Real primary and probe counts are kept separately. The optional
 for the primary and candidate probabilities. It still solves the batch and updates
 the persistent bias for the next batch.
 
+The controller diagnostic recipe uses `--moe11-balance-source batch`,
+`--moe11-bias-decay 0.998`, and `--moe11-soft-bias persistent`. Each solve starts
+from 0.998 times the centered persistent bias. It ranks experts by unsmoothed
+traffic under that starting bias and uses the same power exponent of 0.55.
+The fraction of the gap from batch share `a` to power target `q` is
+`0.40 + 0.60 * clamp(1 - a / q, 0, 1)`. The hard primary and challengers use
+the solved bias. The routing loss evaluates those candidates with the decayed
+pre-solve bias. The stored bias moves 10% from the decayed starting bias toward
+the solution. Validation and export use the stored bias, and EMA traffic is
+logged as telemetry. The diagnostic recipe uses z-loss weight `0.0002`.
+
 The nettest recipe uses `--moe11-candidates 4`, `--moe11-exploration 0`,
 `alpha=1.4` and `T=0.75`. Soft4 probes the next three experts in biased score
 order. The trainer's default Soft2 uses one challenger with an optional
@@ -211,6 +222,15 @@ engine network. The trainer prints this profile once. It reuses
 validation at the final step, or evaluates up to eight validation batches
 per rank for a final sample if needed. Unavailable validation cells are
 left blank.
+
+The controller diagnostic also logs the latest training solve's bias span,
+RMS, and correction RMS, together with the soft probability of primaries
+promoted by that solve. During validation it compares raw, batch-solved, and
+frozen routes on a fixed subset of up to 512 positions per rank. It evaluates
+all 64 expert losses for each position and reports average rank, regret,
+and routed loss, plus the raw score gaps. The sampled positions and their
+full batch of routing contexts are saved across same-world-size checkpoint
+resumes.
 
 The original nettest branch `codex/moe11` runs a fresh 50-epoch stage, then
 resumes its checkpoint with a cumulative limit of 200 epochs. Each stage

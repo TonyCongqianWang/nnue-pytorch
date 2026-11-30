@@ -17,7 +17,13 @@ def ddp_worker(rank, store, checkpoint):
     try:
 
         def create_trainer():
-            model = make_nnue(moe11_candidates=4, moe11_exploration=0.0)
+            model = make_nnue(
+                moe11_candidates=4,
+                moe11_exploration=0.0,
+                moe11_balance_source="batch",
+                moe11_bias_decay=0.998,
+                moe11_soft_bias="persistent",
+            )
             optimizer, schedulers = model.configure_optimizers()
             if isinstance(optimizer, list):
                 (optimizer,) = optimizer
@@ -45,6 +51,7 @@ def ddp_worker(rank, store, checkpoint):
         torch.manual_seed(500 + rank)  # exercise rank-local lambda jitter replay
 
         def run(trainer, seed):
+            trainer.model.train()
             batch = make_batch(23, 100 * rank + seed)
             trainer.optimizer.zero_grad(set_to_none=True)
             outputs = trainer._training_step(batch)
@@ -73,11 +80,19 @@ def ddp_worker(rank, store, checkpoint):
             dist.broadcast(remote, src=0)
             torch.testing.assert_close(remote, p, rtol=0, atol=0)
 
+        audit_batch = make_batch(23, 300 + rank)
+        trainer.validate([audit_batch])
         trainer.save_checkpoint(str(checkpoint))
         dist.barrier()
         loss = run(trainer, 3)
         new = create_trainer()
         new.load_checkpoint(str(checkpoint))
+        for restored, original in zip(new.model._routing_sample, audit_batch):
+            torch.testing.assert_close(restored, original)
+        torch.testing.assert_close(new.model._routing_sample_contexts, audit_batch[-1])
+        torch.testing.assert_close(
+            new.model._previous_frozen_ids, trainer.model._previous_frozen_ids
+        )
         replay = run(new, 3)
         torch.testing.assert_close(replay, loss, rtol=0, atol=0)
         for a, b in zip(new.model.model.parameters(), trainer.model.model.parameters()):
@@ -105,12 +120,15 @@ def ddp_worker(rank, store, checkpoint):
         torch.testing.assert_close(exposure, resumed_router.primary_counts)
         if rank == 0:
             with (checkpoint.parent / "run" / "routing-history.csv").open() as f:
-                [row] = csv.DictReader(f)
+                row = list(csv.DictReader(f))[-1]
             assert row["positions"] == "46"
             assert int(row["search_tree_positions"]) == expected[1].sum()
             assert float(row["val_best_of_four_gain"]) >= 0.0
             assert float(row["val_sample_rank_4_gap_p95"]) >= 0.0
             assert 0 <= int(row["val_min_expert"]) < 64
+            for route in ("raw", "batch_solve", "export_bias"):
+                assert 1 <= float(row[f"val_heldout_{route}_rank"]) <= 64
+                assert float(row[f"val_heldout_{route}_regret"]) >= 0
     finally:
         dist.destroy_process_group()
 

@@ -151,6 +151,27 @@ class RoutingDiagnostics:
                 ),
                 flush=True,
             )
+        if "heldout_raw_rank" in metrics:
+            routes = (
+                ("raw", "raw"),
+                ("batch", "batch_solve"),
+                ("frozen", "export_bias"),
+            )
+            route_summary = " | ".join(
+                f"{label} rank={metrics[f'heldout_{name}_rank']:.2f} "
+                f"loss={metrics[f'heldout_{name}_loss']:.6g} "
+                f"regret={metrics[f'heldout_{name}_regret']:.6g}"
+                for label, name in routes
+            )
+            print(f"[MOE11 all-expert sample] {route_summary}", flush=True)
+            print(
+                "[MOE11 raw scores] "
+                f"top_gap_p95={metrics['heldout_raw_top_gap_p95']:.4f} "
+                f"bottom_gap_p95={metrics['heldout_raw_bottom_gap_p95']:.4f} "
+                f"most_frequent_min=E{int(metrics['heldout_raw_min_expert'])} "
+                f"share={metrics['heldout_raw_min_expert_share']:.2%}",
+                flush=True,
+            )
         solver_metrics = {}
         if self.router.balance and self.router.probe_step:
             target = self.router.last_requested_traffic
@@ -170,6 +191,40 @@ class RoutingDiagnostics:
                 f"actual={l1_actual:.4f} persistent_span={bias_span:.4f}",
                 flush=True,
             )
+            if self.router.balance_source == "batch":
+                persistent = self.router.bias
+                solved = self.router.last_solved_bias
+                correction = solved - self.router.last_starting_bias
+                names = (
+                    "persistent_bias_rms",
+                    "solved_bias_span",
+                    "solved_bias_rms",
+                    "bias_correction_rms",
+                )
+                values = torch.stack(
+                    (
+                        persistent.square().mean().sqrt(),
+                        solved.max() - solved.min(),
+                        solved.square().mean().sqrt(),
+                        correction.square().mean().sqrt(),
+                    )
+                ).tolist()
+                bias_metrics = dict(zip(names, values))
+                if "promoted_primary_soft_mass" in self.train_metrics:
+                    promoted = self.train_metrics["dispatch_export_disagreement"]
+                    bias_metrics["train_last_promoted_primary_fraction"] = promoted
+                    if promoted:
+                        bias_metrics["train_last_promoted_primary_soft_probability"] = (
+                            self.train_metrics["promoted_primary_soft_mass"] / promoted
+                        )
+                solver_metrics.update(bias_metrics)
+                print(
+                    "[MOE11 bias correction] "
+                    + " ".join(
+                        f"{name}={value:.5g}" for name, value in bias_metrics.items()
+                    ),
+                    flush=True,
+                )
         row = {
             "epoch": epoch,
             "step": step,

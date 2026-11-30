@@ -25,6 +25,12 @@ class ModelConfig(LayerStacksConfig):
     """Probability of a uniform challenger in Soft2. Soft4 uses ranked candidates."""
     moe11_dispatch: Literal["batch", "persistent"] = "batch"
     """Use the batch solve for dispatch, or use the persistent bias with next-batch updates."""
+    moe11_balance_source: Literal["ema", "batch"] = "ema"
+    """Use EMA recovery or rank and linearly recover from unsmoothed batch traffic."""
+    moe11_bias_decay: float = 1.0
+    """Multiplier on persistent bias before a training solve."""
+    moe11_soft_bias: Literal["dispatch", "persistent"] = "dispatch"
+    """Score training candidates with the dispatch bias or the pre-solve bias."""
     moe11_score_range: float = 0.0
     """Maximum per-position logit span. Zero disables the cap."""
     moe11_bias_span: float = 0.0
@@ -47,6 +53,8 @@ class ModelConfig(LayerStacksConfig):
                 raise ValueError(f"{name} must be finite and nonnegative")
         if self.moe11_dispatch not in ("batch", "persistent"):
             raise ValueError("MOE11 dispatch policy must be batch or persistent")
+        if not 0.0 <= self.moe11_bias_decay <= 1.0:
+            raise ValueError("MOE11 bias decay must be between zero and one")
         if self.ls_remap_data or self.ls_remap_table:
             raise ValueError(
                 "MOE11 requires all 64 experts; clear layer-stack remapping"

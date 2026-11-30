@@ -1,4 +1,5 @@
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
 from torchmetrics import MeanMetric, MetricCollection
 
@@ -120,6 +121,7 @@ def calculate_moe11_losses(
     actual_lambda,
     temperature,
     validation_primary=None,
+    promoted_primary=None,
 ):
     target, weights = sf_loss_targets(
         score.float(), outcome.float(), loss_params, actual_lambda
@@ -192,6 +194,10 @@ def calculate_moe11_losses(
             metrics["expert_regret"] = values.new_zeros((2, EXPERTS)).scatter_add_(
                 1, validation_primary.expand(2, -1), values
             )
+        if promoted_primary is not None:
+            metrics["promoted_primary_soft_mass"] = (
+                probabilities[:, 0] * promoted_primary
+            ).mean()
     return main, route, metrics
 
 
@@ -230,6 +236,7 @@ class NNUE(nn.Module):
         self._sf_loss_fn = calculate_sf_loss
         self._moe11_loss_fn = calculate_moe11_losses
         self._routing_sample = None
+        self._routing_sample_contexts = None
         self._previous_frozen_ids = None
         self._check_routing_sample = True
 
@@ -551,6 +558,8 @@ class NNUE(nn.Module):
         # sampled per-example lambda values and the current warmup phase.
         if self._routing_sample is None:
             self._routing_sample = tuple(t[:512].clone() for t in batch)
+            if self.model.router.balance_source == "batch":
+                self._routing_sample_contexts = batch[-1].clone()
         sample = self._routing_sample
         _, _, _, _, outcome, score, _ = sample
         actual_lambda = self.current_lambda
@@ -558,21 +567,72 @@ class NNUE(nn.Module):
             actual_lambda = actual_lambda[: len(score)]
             if len(actual_lambda) < len(score):
                 actual_lambda = self.current_lambda.mean()
-        live, frozen, live_y, frozen_y = self.model.compare_dispatch(
-            sample, *self.quantization_flags(current_step)
-        )
         params = self.config.loss_params
         target, weights = sf_loss_targets(score, outcome, params, actual_lambda)
         scale = self.model.quantization.nnue2score
-        metrics = {
-            "heldout_route_disagreement": (live != frozen).float().mean(),
-            "heldout_batch_solve_loss": weighted_mean(
-                unreduced_sf_loss(live_y * scale, target, params), weights
-            ),
-            "heldout_export_bias_loss": weighted_mean(
-                unreduced_sf_loss(frozen_y * scale, target, params), weights
-            ),
-        }
+        quantization = self.quantization_flags(current_step)
+        if self.model.router.balance_source == "batch":
+            router = self.model.router
+            raw = router.raw_logits(sample[-1])
+            logits = router.dispatch_logits(raw)
+            frozen = router.inference_ids(sample[-1])
+            # Solve on a full batch while scoring every expert on its fixed subset.
+            solved = router.batch_bias(router(self._routing_sample_contexts))
+            live = (logits + solved).argmax(dim=1)
+            ft = self.model.forward_ft(*sample[:4], *quantization)
+            ids = torch.arange(EXPERTS, device=ft.device).expand(len(ft), -1)
+            prepared = self.model.layer_stacks.prepare(quantization[1])
+            predictions = self.model.probe_stacks(ft, ids, *quantization, prepared)
+            costs = unreduced_sf_loss(predictions * scale, target, params)
+            best_cost = costs.amin(dim=1, keepdim=True)
+            metrics = {}
+            for name, routed in (
+                ("raw", raw.argmax(dim=1)),
+                ("batch_solve", live),
+                ("export_bias", frozen),
+            ):
+                chosen = costs.gather(1, routed[:, None])
+                rank = (
+                    1
+                    + (costs < chosen).sum(dim=1, keepdim=True)
+                    + ((costs == chosen).sum(dim=1, keepdim=True) - 1) * 0.5
+                )
+                metrics[f"heldout_{name}_loss"] = weighted_mean(chosen, weights)
+                metrics[f"heldout_{name}_rank"] = weighted_mean(rank, weights)
+                metrics[f"heldout_{name}_regret"] = weighted_mean(
+                    chosen - best_cost, weights
+                )
+            top = raw.topk(2, dim=1).values
+            bottom, bottom_ids = raw.topk(2, dim=1, largest=False)
+            gap_quantile = raw.new_tensor(0.95)
+            minimum_counts = bottom_ids[:, 0].bincount(minlength=EXPERTS)
+            if dist.is_available() and dist.is_initialized():
+                dist.all_reduce(minimum_counts)
+            minimum_id = minimum_counts.argmax()
+            metrics.update(
+                heldout_raw_top_gap_p95=torch.quantile(
+                    top[:, 0] - top[:, 1], gap_quantile
+                ),
+                heldout_raw_bottom_gap_p95=torch.quantile(
+                    bottom[:, 1] - bottom[:, 0], gap_quantile
+                ),
+                heldout_raw_min_expert=minimum_id.float(),
+                heldout_raw_min_expert_share=minimum_counts.max()
+                / minimum_counts.sum(),
+            )
+        else:
+            live, frozen, live_y, frozen_y = self.model.compare_dispatch(
+                sample, *quantization
+            )
+            metrics = {
+                "heldout_batch_solve_loss": weighted_mean(
+                    unreduced_sf_loss(live_y * scale, target, params), weights
+                ),
+                "heldout_export_bias_loss": weighted_mean(
+                    unreduced_sf_loss(frozen_y * scale, target, params), weights
+                ),
+            }
+        metrics["heldout_route_disagreement"] = (live != frozen).float().mean()
         if self._previous_frozen_ids is not None:
             metrics["heldout_route_churn"] = (
                 (self._previous_frozen_ids != frozen).float().mean()
@@ -658,6 +718,9 @@ class NNUE(nn.Module):
                 actual_lambda,
                 mc.moe11_temperature,
                 prediction.route.primary if validation else None,
+                prediction.route.disagreement
+                if self.training and self.model.router.soft_bias == "persistent"
+                else None,
             )
             metrics["controller_forced"] = prediction.route.forced.float().mean()
             metrics["dispatch_export_disagreement"] = (

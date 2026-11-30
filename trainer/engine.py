@@ -256,6 +256,19 @@ class SimpleTrainer:
             }
             if self.device.type == "cuda":
                 local_rng["cuda"] = torch.cuda.get_rng_state(self.device)
+            if (
+                unwrapped._routing_sample_contexts is not None
+                and unwrapped._previous_frozen_ids is not None
+            ):
+                local_rng["routing_sample"] = tuple(
+                    t.cpu() for t in unwrapped._routing_sample
+                )
+                local_rng["routing_sample_contexts"] = (
+                    unwrapped._routing_sample_contexts.cpu()
+                )
+                local_rng["routing_sample_frozen_ids"] = (
+                    unwrapped._previous_frozen_ids.cpu()
+                )
             if self.world_size > 1:
                 rank_states = [None] * self.world_size if self.rank == 0 else None
                 dist.gather_object(local_rng, rank_states, dst=0)
@@ -309,6 +322,10 @@ class SimpleTrainer:
             if self.device.type == "cuda" and "cuda" in rng:
                 torch.cuda.set_rng_state(rng["cuda"].cpu(), self.device)
             unwrapped.lambda_scheduler.jitter_buffer.copy_(rng["jitter"])
+            if len(rank_states) == self.world_size and "routing_sample" in rng:
+                unwrapped._routing_sample = rng["routing_sample"]
+                unwrapped._routing_sample_contexts = rng["routing_sample_contexts"]
+                unwrapped._previous_frozen_ids = rng["routing_sample_frozen_ids"]
         return checkpoint
 
     # ------------------------------------------------------------------

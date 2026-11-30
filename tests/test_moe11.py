@@ -654,6 +654,25 @@ def test_compile_parity_and_static_tensor_payload():
         )
 
 
+def test_aggregate_export_histogram_preserves_network_bytes(capsys):
+    model = make_nnue().model.eval()
+    model.route_lut = torch.zeros(CONTEXTS, dtype=torch.uint8)
+    with torch.no_grad():
+        model.layer_stacks.l2.linear.weight[0, 0] = (
+            model.quantization.max_hidden_weight[1]
+        )
+        quiet = NNUEWriter(model)
+        assert capsys.readouterr().out == ""
+        aggregate = NNUEWriter(model, histogram_mode="aggregate")
+    assert aggregate.buf == quiet.buf
+    report = capsys.readouterr().out
+    assert "bucket 0" not in report
+    for name in ("ls_l1", "ls_l2", "ls_output"):
+        assert report.count(f"all experts {name}_weight:") == 1
+        assert report.count(f"all experts {name}_bias:") == 1
+    assert "At quantization bounds: 1 (" in report
+
+
 def test_exhaustive_lut_serialization_and_expert_permutation():
     torch.manual_seed(99)
     cfg = ModelConfig(L1=16, moe11=True)

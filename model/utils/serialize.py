@@ -3,7 +3,7 @@ import struct
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import reduce
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -83,6 +83,13 @@ def get_histogram_callback(hist_title: str, verbose: bool):
         print(f"Number of elements: {total_elements}")
         print(f"Minimum value in layer is {min_value}, occurring {num_argmin} times.")
         print(f"Maximum value in layer is {max_value}, occurring {num_argmax} times.")
+        bound = torch.iinfo(values.dtype).max
+        at_bounds = (num_argmin if min_value == -bound else 0) + (
+            num_argmax if max_value == bound else 0
+        )
+        print(
+            f"At quantization bounds: {at_bounds:,} ({at_bounds / total_elements:.4%})"
+        )
         print("-" * 15)
 
     return histogram_callback
@@ -128,11 +135,16 @@ class NNUEWriter:
         description: str | None = None,
         verbose: bool = False,
         exporter: BufferExporter | CountingExporter | None = None,
+        *,
+        histogram_mode: Literal["none", "aggregate", "all"] = "none",
     ):
         if description is None:
             description = DEFAULT_DESCRIPTION
 
-        self.verbose = verbose
+        if histogram_mode not in ("none", "aggregate", "all"):
+            raise ValueError("histogram_mode must be none, aggregate or all")
+        self.histogram_mode = "all" if verbose else histogram_mode
+        self._layer_histograms: dict[str, list[torch.Tensor]] = {}
 
         if exporter is None:
             exporter = BufferExporter()
@@ -184,6 +196,11 @@ class NNUEWriter:
             self.write_fc_layer(
                 model, output, layer_stacks.output.layer_key, f"bucket {bucket}"
             )
+        if self.histogram_mode == "aggregate":
+            print_histogram = get_histogram_callback("all experts", True)
+            for name, chunks in self._layer_histograms.items():
+                print_histogram(name, torch.cat(chunks))
+            self._layer_histograms.clear()
 
     @property
     def buf(self) -> bytearray:
@@ -234,7 +251,7 @@ class NNUEWriter:
 
         # biases are exported as i16s
         biases = model.quantization.quantize_feature_transformer_bias(
-            bias, get_histogram_callback("", self.verbose)
+            bias, get_histogram_callback("", self.histogram_mode != "none")
         )
 
         self.write_tensor(biases)
@@ -245,7 +262,9 @@ class NNUEWriter:
             n = f.NUM_REAL_FEATURES
             f_export_dtype = f.EXPORT_WEIGHT_DTYPE
 
-            ft_histogram_callback = get_histogram_callback(f.FEATURE_NAME, self.verbose)
+            ft_histogram_callback = get_histogram_callback(
+                f.FEATURE_NAME, self.histogram_mode != "none"
+            )
             segment_weight = weight[offset : offset + n]
             segment_weight = model.quantization.quantize_feature_transformer_weights(
                 segment_weight, f_export_dtype, ft_histogram_callback
@@ -253,6 +272,11 @@ class NNUEWriter:
             offset += n
 
             self.write_tensor(segment_weight)
+
+    def _collect_layer_histogram(self, name: str, values: torch.Tensor) -> None:
+        self._layer_histograms.setdefault(name, []).append(
+            values.detach().flatten().cpu()
+        )
 
     def write_fc_layer(
         self,
@@ -268,8 +292,13 @@ class NNUEWriter:
         if layer_key is None:
             raise RuntimeError("layer_key required for quantization.")
 
+        callback = (
+            self._collect_layer_histogram
+            if self.histogram_mode == "aggregate"
+            else get_histogram_callback(desc, self.histogram_mode == "all")
+        )
         bias, weight = model.quantization.quantize_fc_layer(
-            bias, weight, layer_key, get_histogram_callback(desc, self.verbose)
+            bias, weight, layer_key, callback
         )
 
         # FC inputs are padded to 32 elements by spec.

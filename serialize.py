@@ -3,7 +3,7 @@ import os
 import sys
 import warnings
 from dataclasses import dataclass, field
-from typing import Annotated
+from typing import Annotated, Literal
 
 import torch
 import tyro
@@ -16,6 +16,7 @@ except ImportError as e:
     DataloaderSkipConfig = None
 
 import model as M
+from model.modules.moe11 import LOADER_KEY
 from model.runtime import MatmulPrecision, configure_matmul, resolve_device
 from model.utils.serialize import CountingExporter, NNUEWriter
 
@@ -38,8 +39,9 @@ class SerializeConfig:
     """Deprecated alias for compression."""
 
     histogram: bool = False
-    """Print a histogram and min/max stats of the quantized values of every
-    exported layer."""
+    """Print histograms for each expert (alias for --histogram-mode all)."""
+    histogram_mode: Literal["auto", "none", "aggregate", "all"] = "auto"
+    """Print layer histograms. Auto aggregates MOE11 exports across experts."""
 
     ft_perm: str | None = None
     """Path to a file that defines the permutation to use on the feature transformer."""
@@ -225,8 +227,22 @@ def main():
             and getattr(nnue.model, "router", None) is not None
         ):
             nnue.model.router.to(runtime_device)
+        histogram_mode = serialize_config.histogram_mode
+        if histogram_mode == "auto":
+            # Report the initial export once in the nettest conversion pipeline.
+            optimizing_export = (
+                args.source.endswith(".nnue") and serialize_config.ft_optimize
+            )
+            histogram_mode = (
+                "aggregate"
+                if nnue.model.ls_keys == LOADER_KEY and not optimizing_export
+                else "none"
+            )
         writer = M.NNUEWriter(
-            nnue.model, model_description, verbose=serialize_config.histogram
+            nnue.model,
+            model_description,
+            verbose=serialize_config.histogram,
+            histogram_mode=histogram_mode,
         )
         buf = writer.buf
 

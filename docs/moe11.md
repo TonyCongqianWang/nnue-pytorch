@@ -108,6 +108,12 @@ compares every serialized expert ID against the frozen checkpoint router and
 fails on any difference. Router scoring itself uses elementwise FP32. Local
 end-to-end CPU export and crosscheck matched all 2,304,000 entries.
 
+MOE11 export logs a histogram for each FT segment and one histogram per
+dense weight or bias tensor aggregated over all experts. Each histogram
+reports the integer range and number of values at the quantization bounds.
+Use `--histogram-mode all` for per-expert histograms or `--histogram-mode none`
+for quiet export.
+
 K32H3 retains hash `0xAB005CEF` and the native/engine per-perspective rule.
 An enemy queen selects block 2. Any rook or queen with no enemy queen selects
 block 1. A board without rooks or queens selects block 0. The six-state material
@@ -209,7 +215,8 @@ left blank.
 The original nettest branch `codex/moe11` runs a fresh 50-epoch stage, then
 resumes its checkpoint with a cumulative limit of 200 epochs. Each stage
 has one repetition and uses the full recipe's schedule. It publishes the four small files alongside the net
-and prints their download links. Attempts that return control to nettest
+and appends the step SHA to their published filenames, for example
+`routing-history-<step-sha>.csv`. It prints their download links. Attempts that return control to nettest
 can publish reports already written even if training is incomplete.
 
 The original 50-epoch diagnostic had nine experts with zero recent training

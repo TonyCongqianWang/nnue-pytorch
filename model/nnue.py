@@ -208,6 +208,30 @@ class NNUE(nn.Module):
             },
         ]
 
+        stacks = self.model.layer_stacks
+        if stacks.residual_width:
+            train_params = [
+                group
+                for group in train_params
+                if not (len(group["params"]) == 1 and group["params"][0] is None)
+            ]
+            for layer in stacks.extra_hidden:
+                train_params.append(
+                    {
+                        "params": [layer.linear.weight],
+                        "lr": LRs[6],
+                        "weight_decay": dense_wd,
+                    }
+                )
+            for i, layer in enumerate(stacks.projections()[:-1]):
+                train_params.append(
+                    {
+                        "params": [layer.activation_bias],
+                        "lr": LRs[5 if i == 0 else 7],
+                        "weight_decay": 0.0,
+                    }
+                )
+
         # Layer-stack group factors (--ls-factors): weights decayed like the l1 factorizer, biases without decay.
         gfw = self.model.layer_stacks.group_factor_params(biases=False)
         gfb = self.model.layer_stacks.group_factor_params(biases=True)

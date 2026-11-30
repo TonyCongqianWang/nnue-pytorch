@@ -52,8 +52,11 @@ class LayerStacks(nn.Module):
         self.raw_count = raw_count
         self.count = count
         self.L1 = config.L1
-        self.L2 = config.L2
-        self.L3 = config.L3
+        self.residual_width = config.residual_width
+        if self.residual_width not in (0, 16, 32):
+            raise ValueError("residual_width must be 0, 16, or 32")
+        self.L2 = self.residual_width or config.L2
+        self.L3 = self.residual_width or config.L3
         self.quantization = quantization
 
         # Factorizer only for the first layer because later
@@ -61,19 +64,50 @@ class LayerStacks(nn.Module):
         # This is by design. The weights in the further layers should be
         # able to diverge a lot.
         self.l1 = FactorizedStackedLinear(
-            2 * self.L1 // 2, self.L2, raw_count, quantization, "ls_l1"
+            self.L1,
+            self.L2,
+            raw_count,
+            quantization,
+            "ls_l1",
+            dual_bias=bool(self.residual_width),
         )
-        self.l2 = StackedLinear(self.L2 * 2, self.L3, raw_count, quantization, "ls_l2")
+        self.l2 = StackedLinear(
+            self.L2 * 2,
+            self.L3,
+            raw_count,
+            quantization,
+            "ls_l2",
+            dual_bias=bool(self.residual_width),
+        )
+        self.extra_hidden = nn.ModuleList()
+        if self.residual_width:
+            self.extra_hidden.extend(
+                StackedLinear(
+                    self.L3 * 2,
+                    self.L3,
+                    raw_count,
+                    quantization,
+                    "ls_l2",
+                    dual_bias=True,
+                )
+                for _ in range(2)
+            )
 
         self.output = StackedLinear(
-            self.L2 * 2 + self.L3 * 2, 1, raw_count, quantization, "ls_output"
+            self.L2 * 2 + self.L3 * 2 * (1 + len(self.extra_hidden)),
+            1,
+            raw_count,
+            quantization,
+            "ls_output",
+            bias=not self.residual_width,
         )
         if count != raw_count:
-            for layer in (self.l1, self.l2, self.output):
+            for layer in self.projections():
                 layer.keep_first_stacks(count)
 
-        with torch.no_grad():
-            self.output.linear.bias.zero_()
+        if self.output.linear.bias is not None:
+            with torch.no_grad():
+                self.output.linear.bias.zero_()
 
         factors = [f for f in config.ls_factors.split(":") if f]
         if factors:
@@ -83,6 +117,15 @@ class LayerStacks(nn.Module):
         self.register_buffer("stack_remap", stored[remap], persistent=False)
         self.register_buffer("stack_fallback", remap.clone())
 
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if not hasattr(self, "residual_width"):
+            self.residual_width = 0
+            self.extra_hidden = nn.ModuleList()
+
+    def projections(self) -> tuple[StackedLinear, ...]:
+        return self.l1, self.l2, *self.extra_hidden, self.output
+
     def forward(
         self,
         x: torch.Tensor,
@@ -90,6 +133,11 @@ class LayerStacks(nn.Module):
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
     ):
+        if self.residual_width:
+            return self.forward_residual(
+                x, ls_indices, fake_quantize_acts, fake_quantize_weights
+            )
+
         l1c_ = self.l1(x, ls_indices, fake_quantize_weights)
 
         # Extract the short-path skip connection before fake quantization
@@ -139,6 +187,40 @@ class LayerStacks(nn.Module):
         )
         return l3x_
 
+    def forward_residual(
+        self, x, ls_indices, fake_quantize_acts, fake_quantize_weights
+    ):
+        acts = []
+        state, bias = self.l1(x, ls_indices, fake_quantize_weights)
+        hidden = (self.l2, *self.extra_hidden)
+        for i in range(len(hidden) + 1):
+            if i:
+                branch, bias = hidden[i - 1](
+                    acts[-1], ls_indices, fake_quantize_weights
+                )
+                state = (state + branch) * 0.5
+                if fake_quantize_acts:
+                    state = self.quantization.fake_quantize_residual(state)
+
+            square_bias, linear_bias = bias.chunk(2, dim=1)
+            square = (state + square_bias).square()
+            linear = state + linear_bias
+            if fake_quantize_acts:
+                square = self.quantization.fake_quantize_ls_act(square)
+                linear = self.quantization.fake_quantize_ls_act(linear)
+            square = square * self.quantization.sqr_crelu_correction_factor
+            acts.append(
+                self.quantization.clip_ls_act(torch.cat((square, linear), dim=1))
+            )
+
+        score = self.output(torch.cat(acts, dim=1), ls_indices, fake_quantize_weights)
+        score = score + state[:, -2:-1] - state[:, -1:]
+        return (
+            self.quantization.fake_quantize_output(score)
+            if fake_quantize_acts
+            else score
+        )
+
     @staticmethod
     def factor_maps(
         count: int, names: list[str], keys: list[str]
@@ -163,12 +245,12 @@ class LayerStacks(nn.Module):
         return maps
 
     def set_group_factors(self, maps: list[torch.Tensor]) -> None:
-        for layer in (self.l1, self.l2, self.output):
+        for layer in self.projections():
             layer.set_group_factors(maps)
 
     def group_factor_params(self, biases: bool) -> list:
         out = []
-        for layer in (self.l1, self.l2, self.output):
+        for layer in self.projections():
             out += list(layer.group_factor_b if biases else layer.group_factor_w)
         return out
 
@@ -179,15 +261,15 @@ class LayerStacks(nn.Module):
     @torch.no_grad()
     def get_coalesced_layer_stacks(
         self,
-    ) -> Generator[tuple[nn.Linear, nn.Linear, nn.Linear], None, None]:
+    ) -> Generator[tuple[nn.Linear, ...], None, None]:
         # During training the buckets are represented by a single, wider, layer.
         # This representation needs to be transformed into individual layers
         # for the serializer, because the buckets are interpreted as separate layers.
         for j in range(self.count):
-            yield self.l1.at_index(j), self.l2.at_index(j), self.output.at_index(j)
+            yield tuple(layer.at_index(j) for layer in self.projections())
 
     @torch.no_grad()
     def coalesce_layer_stacks_inplace(self) -> None:
         self.l1.coalesce_weights()
-        self.l2.coalesce_group_factors()
-        self.output.coalesce_group_factors()
+        for layer in self.projections()[1:]:
+            layer.coalesce_group_factors()

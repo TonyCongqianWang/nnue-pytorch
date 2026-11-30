@@ -13,6 +13,8 @@ class LayerStacksConfig:
     """Size of second hidden layer."""
     L3: Annotated[int, tyro.conf.arg(name="l3")] = 32
     """Size of third hidden layer."""
+    residual_width: int = 0
+    """Four hidden projections with dual activation biases, at width 16 or 32. Zero selects the original architecture."""
     ls_factors: Annotated[str, tyro.conf.arg(name="ls-factors")] = (
         "piececount+queen:pawnhalf:manyoffi"
     )

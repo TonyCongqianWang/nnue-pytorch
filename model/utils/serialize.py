@@ -131,19 +131,25 @@ class NNUEWriter:
         # 2. Payload (Feature Transformer + Layer Stacks)
         self.int32(model.feature_hash ^ (model.L1 * 2))  # Feature transformer hash
         self.write_feature_transformer(model)
-        for bucket, (l1, l2, output) in enumerate(
-            layer_stacks.get_coalesced_layer_stacks()
-        ):
+        projections = layer_stacks.projections()
+        activation_biases = [
+            layer.effective_parameters()[1].detach().reshape(layer_stacks.count, -1)
+            if layer.activation_bias is not None
+            else None
+            for layer in projections
+        ]
+        for bucket, layers in enumerate(layer_stacks.get_coalesced_layer_stacks()):
             self.int32(fc_hash)  # FC layers hash
-            self.write_fc_layer(
-                model, l1, layer_stacks.l1.layer_key, f"bucket {bucket}"
-            )
-            self.write_fc_layer(
-                model, l2, layer_stacks.l2.layer_key, f"bucket {bucket}"
-            )
-            self.write_fc_layer(
-                model, output, layer_stacks.output.layer_key, f"bucket {bucket}"
-            )
+            for layer, projection, biases in zip(
+                layers, projections, activation_biases
+            ):
+                self.write_fc_layer(
+                    model, layer, projection.layer_key, f"bucket {bucket}"
+                )
+                if biases is not None:
+                    self.write_tensor(
+                        model.quantization.quantize_activation_bias(biases[bucket])
+                    )
 
     @property
     def buf(self) -> bytearray:
@@ -157,21 +163,17 @@ class NNUEWriter:
         prev_hash ^= model.L1 * 2
 
         # Fully connected layers
-        layers = [
-            model.layer_stacks.l1.linear,
-            model.layer_stacks.l2.linear,
-            model.layer_stacks.output.linear,
-        ]
-        for layer in layers:
-            layer_hash = 0xCC03DAE4
-            layer_hash += layer.out_features // model.num_ls_buckets
+        for layer in model.layer_stacks.projections():
+            layer_hash = 0xCC03DAE4 + layer.out_features
             layer_hash ^= prev_hash >> 1
             layer_hash ^= (prev_hash << 31) & 0xFFFFFFFF
-            if layer.out_features // model.num_ls_buckets != 1:
-                # Clipped ReLU hash
+            if layer.out_features != 1:
                 layer_hash = (layer_hash + 0x538D24C7) & 0xFFFFFFFF
             prev_hash = layer_hash
-        return layer_hash
+        # The residual format has bias-free projections and stores dual biases separately.
+        return (
+            prev_hash ^ 0x43B6E672 if model.layer_stacks.residual_width else prev_hash
+        )
 
     def write_header(self, model: NNUEModel, fc_hash: int, description: str) -> None:
         self.int32(VERSION)  # version
@@ -222,7 +224,7 @@ class NNUEWriter:
         desc: str,
     ) -> None:
         # FC layers are stored as int8 weights, and int32 biases
-        bias = layer.bias.data
+        bias = layer.bias.data if layer.bias is not None else None
         weight = layer.weight.data
 
         if layer_key is None:
@@ -240,7 +242,8 @@ class NNUEWriter:
             new_w[:, : weight.shape[1]] = weight
             weight = new_w
 
-        self.write_tensor(bias)
+        if bias is not None:
+            self.write_tensor(bias)
         # Weights stored as [outputs][inputs], so we can flatten
         self.write_tensor(weight)
 
@@ -291,29 +294,23 @@ class NNUEReader:
 
         self.read_feature_transformer(self.model.input)
 
-        layers = [
-            self.model.layer_stacks.l1,
-            self.model.layer_stacks.l2,
-            self.model.layer_stacks.output,
-        ]
-        num_ls_buckets = self.model.num_ls_buckets
-        l_w_slices = [
-            torch.chunk(layer.linear.weight.data, num_ls_buckets, dim=0)
-            for layer in layers
-        ]
-        l_b_slices = [
-            torch.chunk(layer.linear.bias.data, num_ls_buckets, dim=0)
-            for layer in layers
-        ]
-
-        for b in range(num_ls_buckets):
+        layers = ls.projections()
+        for b in range(ls.count):
             self.read_int32(fc_hash)  # FC layers hash
-            for layer_idx in range(len(layers)):
+            for layer in layers:
+                rows = slice(b * layer.out_features, (b + 1) * layer.out_features)
+                bias = layer.linear.bias
                 self.read_fc_layer(
-                    l_w_slices[layer_idx][b],
-                    l_b_slices[layer_idx][b],
-                    layers[layer_idx].layer_key,
+                    layer.linear.weight.data[rows],
+                    bias.data[rows] if bias is not None else None,
+                    layer.layer_key,
                 )
+                if layer.activation_bias is not None:
+                    offset = b * layer.bias_width
+                    bias = self.tensor(np.int32, [layer.bias_width])
+                    layer.activation_bias.data[
+                        offset : offset + layer.bias_width
+                    ].copy_(self.model.quantization.dequantize_activation_bias(bias))
 
     def read_header(self) -> int:
         self.read_int32(VERSION)  # version
@@ -358,27 +355,31 @@ class NNUEReader:
     def read_fc_layer(
         self,
         layer_weight_t: torch.Tensor,
-        layer_bias_t: torch.Tensor,
+        layer_bias_t: torch.Tensor | None,
         layer_key: str,
     ) -> None:
         # FC inputs are padded to 32 elements by spec.
         non_padded_shape = layer_weight_t.shape
         padded_shape = (non_padded_shape[0], ((non_padded_shape[1] + 31) // 32) * 32)
 
-        bias = self.tensor(np.int32, layer_bias_t.shape)
+        bias = (
+            self.tensor(np.int32, layer_bias_t.shape)
+            if layer_bias_t is not None
+            else None
+        )
         weight = self.tensor(np.int8, padded_shape)
 
         bias, weight = self.model.quantization.dequantize_fc_layer(
             bias, weight, layer_key
         )
 
-        layer_bias = bias.to(torch.float32)
         # Strip padding.
         layer_weight = weight[: non_padded_shape[0], : non_padded_shape[1]].to(
             torch.float32
         )
 
-        layer_bias_t.data.copy_(layer_bias)
+        if layer_bias_t is not None:
+            layer_bias_t.data.copy_(bias)
         layer_weight_t.data.copy_(layer_weight)
 
     def read_int32(self, expected: int | None = None) -> int:

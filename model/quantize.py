@@ -150,6 +150,9 @@ class QuantizationManager:
         act_scale = self.config.hidden_quantized_one
         return _fake_quantize_acts(preact, act_scale)
 
+    def fake_quantize_residual(self, preact):
+        return _fake_quantize_acts(preact, self.weight_scales_dict["ls_l1_bias"])
+
     def fake_quantize_skip_act(self, preact):
         # currently no separate quantization necessary, but might be necessary in the future if quant schemes change.
         return preact
@@ -177,7 +180,7 @@ class QuantizationManager:
     def generate_weight_clipping_config(
         self, model: "NNUEModel"
     ) -> list[WeightClippingConfig]:
-        return [
+        groups = [
             {
                 "params": [model.layer_stacks.l1.linear.weight],
                 "min_weight": -self.max_hidden_weight[0],
@@ -198,6 +201,16 @@ class QuantizationManager:
                 "stacked_layer": model.layer_stacks.output,
             },
         ]
+        for layer in model.layer_stacks.extra_hidden:
+            groups.append(
+                {
+                    "params": [layer.linear.weight],
+                    "min_weight": -self.max_hidden_weight[1],
+                    "max_weight": self.max_hidden_weight[1],
+                    "stacked_layer": layer,
+                }
+            )
+        return groups
 
     def quantize_feature_transformer_weights(
         self,
@@ -238,35 +251,51 @@ class QuantizationManager:
 
     def quantize_fc_layer(
         self,
-        bias: torch.Tensor,
+        bias: torch.Tensor | None,
         weight: torch.Tensor,
         layer_key: str,
         callback: Callable | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
         weight_key = f"{layer_key}_weight"
         bias_key = f"{layer_key}_bias"
 
-        bias = _safe_convert(bias.mul(self.weight_scales_dict[bias_key]), torch.int32)
+        if bias is not None:
+            bias = _safe_convert(
+                bias.mul(self.weight_scales_dict[bias_key]), torch.int32
+            )
         weight = _safe_convert(
             weight.mul(self.weight_scales_dict[weight_key]), torch.int8
         )
 
         if callback is not None:
-            callback(bias_key, bias)
+            if bias is not None:
+                callback(bias_key, bias)
             callback(weight_key, weight)
 
         return bias, weight
 
     def dequantize_fc_layer(
         self,
-        bias: torch.Tensor,
+        bias: torch.Tensor | None,
         weight: torch.Tensor,
         layer_key: str,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor | None, torch.Tensor]:
         weight_key = f"{layer_key}_weight"
         bias_key = f"{layer_key}_bias"
 
-        bias = bias.divide(self.weight_scales_dict[bias_key])
+        if bias is not None:
+            bias = bias.divide(self.weight_scales_dict[bias_key])
         weight = weight.divide(self.weight_scales_dict[weight_key])
 
         return bias, weight
+
+    def quantize_activation_bias(self, bias: torch.Tensor):
+        scaled = bias * self.weight_scales_dict["ls_l1_bias"]
+        if not (scaled.abs() <= (1 << 29)).all():
+            raise ValueError(
+                "Residual activation bias exceeds the supported int32 range"
+            )
+        return _safe_convert(scaled, torch.int32)
+
+    def dequantize_activation_bias(self, bias: torch.Tensor):
+        return bias / self.weight_scales_dict["ls_l1_bias"]

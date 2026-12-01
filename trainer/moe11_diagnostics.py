@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from model.modules.moe11_gap import GAP_BINS, GAP_EDGES, GAP_STAT_COUNT
 from model.utils.moe11_profile import routing_profile
 
 
@@ -36,6 +37,39 @@ def write_csv(path, fields, rows):
     pending.replace(path)
 
 
+def print_gap_loss_summary(label, stats):
+    counts, weights, win_weights, signed_gains, positive_gains = stats.tolist()
+    total = sum(counts)
+    if not total:
+        return
+    lines = [
+        (
+            f"[MOE11 gap vs loss] {label} pairs={int(total):,} "
+            "gap=primary_score-challenger_score gain=primary_loss-challenger_loss"
+        ),
+        (
+            f"{'Score gap':>14} {'Pairs':>10} {'Share':>7} {'Win':>7} "
+            f"{'Mean gain':>11} {'Mean |gain|':>12} {'Gain on win':>12} {'Win gain %':>10}"
+        ),
+    ]
+    edges = (-math.inf, *GAP_EDGES, math.inf)
+    total_positive = sum(positive_gains)
+    for i, (n, w, win, signed, positive) in enumerate(
+        zip(counts, weights, win_weights, signed_gains, positive_gains)
+    ):
+        if not w:
+            continue
+        interval = f"[{edges[i]:g},{edges[i + 1]:g})"
+        win_gain = f"{positive / win:.3e}" if win else "-"
+        fraction = positive / total_positive if total_positive else 0
+        lines.append(
+            f"{interval:>14} {int(n):>10,} {n / total:>7.1%} {win / w:>7.1%} "
+            f"{signed / w:>+11.3e} {(2 * positive - signed) / w:>12.3e} "
+            f"{win_gain:>12} {fraction:>10.1%}"
+        )
+    print("\n".join(lines), flush=True)
+
+
 class RoutingDiagnostics:
     def __init__(self, router, directory, rank, world_size):
         self.router = router
@@ -49,6 +83,12 @@ class RoutingDiagnostics:
     def reset_training_window(self, step):
         self.window_start = step
         self.window_primary_start = self.router.primary_counts.clone()
+        self.train_gap_loss = self.new_gap_loss()
+
+    def new_gap_loss(self):
+        counts = self.router.primary_counts
+        dtype = torch.float32 if counts.device.type == "mps" else torch.float64
+        return counts.new_zeros((GAP_STAT_COUNT, GAP_BINS), dtype=dtype)
 
     def write_settings(self, settings):
         if self.rank == 0:
@@ -65,16 +105,22 @@ class RoutingDiagnostics:
         self.counts = counts.new_zeros((3, counts.numel()))
         dtype = torch.float32 if counts.device.type == "mps" else torch.float64
         self.regret = counts.new_zeros((2, counts.numel()), dtype=dtype)
+        self.val_gap_loss = self.new_gap_loss()
 
-    def observe_validation(self, traffic):
+    def observe_validation(self, traffic, gap_loss):
         counts, regret = traffic
         self.counts += counts
         self.regret += regret
+        self.val_gap_loss += gap_loss
 
     def end_validation(self, epoch, step, scope, metrics):
+        train_gap_loss = self.train_gap_loss
+        self.train_gap_loss = self.new_gap_loss()
         if self.world_size > 1:
             dist.all_reduce(self.counts)
             dist.all_reduce(self.regret)
+            dist.all_reduce(train_gap_loss)
+            dist.all_reduce(self.val_gap_loss)
         repeated_step = self.latest is not None and self.latest[0] == step
         self.latest = (step, scope, self.counts, self.regret)
         if self.rank != 0:
@@ -151,6 +197,10 @@ class RoutingDiagnostics:
                 ),
                 flush=True,
             )
+        print_gap_loss_summary(
+            "training log batches (soft scores)", train_gap_loss.cpu()
+        )
+        print_gap_loss_summary("validation (dispatch scores)", self.val_gap_loss.cpu())
         if "heldout_raw_rank" in metrics:
             routes = (
                 ("raw", "raw"),
@@ -159,6 +209,7 @@ class RoutingDiagnostics:
             )
             route_summary = " | ".join(
                 f"{label} rank={metrics[f'heldout_{name}_rank']:.2f} "
+                f"top16={metrics[f'heldout_{name}_top16']:.1%} "
                 f"loss={metrics[f'heldout_{name}_loss']:.6g} "
                 f"regret={metrics[f'heldout_{name}_regret']:.6g}"
                 for label, name in routes

@@ -213,12 +213,19 @@ class SimpleTrainer:
         for logger in self.loggers:
             logger.log_metrics(metrics, step=step)
 
-    def _training_step(self, batch):
+    def _training_step(self, batch, *, record_gap_loss=False):
+        options = {"record_gap_loss": True} if record_gap_loss else {}
         if self._ddp_model is not None:
             return _unwrap_module(self.model).train_step(
-                batch, self.current_epoch, self.global_step, forward=self._ddp_model
+                batch,
+                self.current_epoch,
+                self.global_step,
+                forward=self._ddp_model,
+                **options,
             )
-        return self.model.train_step(batch, self.current_epoch, self.global_step)
+        return self.model.train_step(
+            batch, self.current_epoch, self.global_step, **options
+        )
 
     # ------------------------------------------------------------------
     # Checkpointing
@@ -369,17 +376,21 @@ class SimpleTrainer:
                 self.model.on_train_batch_start(batch, batch_idx)
             self._call_callbacks("on_train_batch_start", self, batch, batch_idx)
 
-            outputs = self._training_step(batch)
+            should_log = (batch_idx + 1) % self.log_every_n_steps == 0 or (
+                batch_idx + 1
+            ) == self.num_training_batches
+            outputs = self._training_step(
+                batch,
+                record_gap_loss=should_log and self.routing_diagnostics is not None,
+            )
             loss = outputs["loss"]
 
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
 
-            should_log = (batch_idx + 1) % self.log_every_n_steps == 0 or (
-                batch_idx + 1
-            ) == self.num_training_batches
             routing = outputs.get("routing")
             if routing and should_log:
+                self.routing_diagnostics.train_gap_loss += outputs["routing_gap_loss"]
                 router = self.model.model.router
                 routing["router_grad_norm"] = torch.nn.utils.get_total_norm(
                     [p.grad for p in router.parameters() if p.grad is not None]
@@ -540,7 +551,9 @@ class SimpleTrainer:
                 )
                 num_val_batches += 1
                 if routing is not None:
-                    routing.observe_validation(outputs["routing_traffic"])
+                    routing.observe_validation(
+                        outputs["routing_traffic"], outputs["routing_gap_loss"]
+                    )
                 for key, value in outputs.get("routing", {}).items():
                     route_sums[key] = route_sums.get(key, 0) + value
                     route_counts[key] = route_counts.get(key, 0) + 1

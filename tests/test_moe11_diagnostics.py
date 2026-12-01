@@ -4,7 +4,20 @@ import json
 import torch
 from test_moe11 import make_batch, make_nnue
 
+from model.modules.moe11_gap import gap_loss_histogram
 from trainer.moe11_diagnostics import RoutingDiagnostics
+
+
+def test_gap_loss_histogram_buckets_signed_gaps_and_weighted_wins():
+    scores = torch.tensor([[0.0, 0.25, 0.0, -0.75], [0.0, -0.25, -0.80, -3.0]])
+    gains = torch.tensor([[0.2, 0.0, -0.1], [0.3, 0.6, float("nan")]])
+    weights = torch.tensor([[1.0], [2.0]])
+    stats = gap_loss_histogram(scores, gains, weights)
+    assert stats[0].tolist() == [0, 0, 1, 1, 1, 2, 0, 0]
+    assert stats[1].tolist() == [0, 0, 1, 1, 2, 3, 0, 0]
+    assert stats[2].tolist() == [0, 0, 1, 0, 2, 2, 0, 0]
+    torch.testing.assert_close(stats[3, [2, 4, 5]], torch.tensor([0.2, 0.6, 1.1]))
+    torch.testing.assert_close(stats[4, [2, 4, 5]], torch.tensor([0.2, 0.6, 1.2]))
 
 
 def test_validation_regret_and_final_summary(tmp_path, monkeypatch, capsys):
@@ -36,11 +49,14 @@ def test_validation_regret_and_final_summary(tmp_path, monkeypatch, capsys):
         if increment:
             router.primary_counts[3] += increment
         diagnostics.start_validation()
-        diagnostics.observe_validation(outputs["routing_traffic"])
+        diagnostics.observe_validation(
+            outputs["routing_traffic"], outputs["routing_gap_loss"]
+        )
         diagnostics.end_validation(2, step, "scheduled", outputs["routing"])
     summary = capsys.readouterr().out
     assert "[MOE11 validation traffic] step=20 scope=scheduled n=19" in summary
     assert "[MOE11 validation signal]" in summary
+    assert "[MOE11 gap vs loss] validation (dispatch scores) pairs=19" in summary
     with (tmp_path / "routing-history.csv").open() as f:
         history = list(csv.DictReader(f))
     assert [row["step"] for row in history] == ["10", "20"]

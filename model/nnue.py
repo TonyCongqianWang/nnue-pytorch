@@ -7,6 +7,7 @@ from .config import NNUEConfig
 from .lambda_utils import LambdaController
 from .model import CandidatePredictions, NNUEModel
 from .modules.moe11 import EXPERTS
+from .modules.moe11_gap import gap_loss_histogram
 
 
 def _get_parameters(
@@ -122,6 +123,7 @@ def calculate_moe11_losses(
     temperature,
     validation_primary=None,
     promoted_primary=None,
+    record_gap_loss=False,
 ):
     target, weights = sf_loss_targets(
         score.float(), outcome.float(), loss_params, actual_lambda
@@ -198,6 +200,10 @@ def calculate_moe11_losses(
             metrics["promoted_primary_soft_mass"] = (
                 probabilities[:, 0] * promoted_primary
             ).mean()
+        if record_gap_loss:
+            metrics["gap_loss"] = gap_loss_histogram(
+                candidate_scores, primary_cost - challenger_cost, weights
+            )
     return main, route, metrics
 
 
@@ -505,21 +511,30 @@ class NNUE(nn.Module):
 
     # --- Training step implementation ---
 
-    def train_step(self, batch, current_epoch, global_step, *, forward=None):
+    def train_step(
+        self, batch, current_epoch, global_step, *, forward=None, record_gap_loss=False
+    ):
         _ = current_epoch
         predictions = self.predict_batch(
             batch, global_step, forward=forward, update_routes=True
         )
-        main, total, metrics = self.compute_losses(predictions, batch, global_step)
+        main, total, metrics = self.compute_losses(
+            predictions, batch, global_step, record_gap_loss=record_gap_loss
+        )
         self.loss_metrics["train_loss_epoch"].update(main.detach())
-        return {"loss": total, "train_loss": main.detach(), "routing": metrics}
+        return {
+            "loss": total,
+            "train_loss": main.detach(),
+            "routing_gap_loss": metrics.pop("gap_loss", None),
+            "routing": metrics,
+        }
 
     @torch.no_grad()
     def val_step(self, batch, current_epoch, global_step):
         _ = current_epoch
         predictions = self.predict_batch(batch, global_step)
         main, _, metrics = self.compute_losses(
-            predictions, batch, global_step, validation=True
+            predictions, batch, global_step, validation=True, record_gap_loss=True
         )
         self.loss_metrics["val_loss_epoch"].update(main)
         outputs = {"val_loss": main, "routing": metrics}
@@ -535,6 +550,7 @@ class NNUE(nn.Module):
                 counts.view(3, EXPERTS),
                 metrics.pop("expert_regret"),
             )
+            outputs["routing_gap_loss"] = metrics.pop("gap_loss")
         if metrics and self._check_routing_sample:
             self._check_routing_sample = False
             metrics.update(self.routing_sample_metrics(batch, global_step))
@@ -599,6 +615,9 @@ class NNUE(nn.Module):
                 )
                 metrics[f"heldout_{name}_loss"] = weighted_mean(chosen, weights)
                 metrics[f"heldout_{name}_rank"] = weighted_mean(rank, weights)
+                metrics[f"heldout_{name}_top16"] = weighted_mean(
+                    (rank <= 16).float(), weights
+                )
                 metrics[f"heldout_{name}_regret"] = weighted_mean(
                     chosen - best_cost, weights
                 )
@@ -686,7 +705,15 @@ class NNUE(nn.Module):
         main, total, _ = self.compute_losses(scorenet, batch, current_step)
         return total if self.training else main
 
-    def compute_losses(self, prediction, batch, current_step, *, validation=False):
+    def compute_losses(
+        self,
+        prediction,
+        batch,
+        current_step,
+        *,
+        validation=False,
+        record_gap_loss=False,
+    ):
         _, _, _, _, outcome, score, _ = batch
         pair = isinstance(prediction, CandidatePredictions)
         scale = self.model.quantization.nnue2score
@@ -721,6 +748,7 @@ class NNUE(nn.Module):
                 prediction.route.disagreement
                 if self.training and self.model.router.soft_bias == "persistent"
                 else None,
+                record_gap_loss=record_gap_loss,
             )
             metrics["controller_forced"] = prediction.route.forced.float().mean()
             metrics["dispatch_export_disagreement"] = (

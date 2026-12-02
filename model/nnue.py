@@ -124,6 +124,7 @@ def calculate_moe11_losses(
     validation_primary=None,
     promoted_primary=None,
     record_gap_loss=False,
+    uniform_challenger=False,
 ):
     target, weights = sf_loss_targets(
         score.float(), outcome.float(), loss_params, actual_lambda
@@ -203,6 +204,13 @@ def calculate_moe11_losses(
         if record_gap_loss:
             metrics["gap_loss"] = gap_loss_histogram(
                 candidate_scores, primary_cost - challenger_cost, weights
+            )
+        if uniform_challenger:
+            gain = primary_cost - challenger_cost[:, -1:]
+            metrics["uniform_challenger_score_gap"] = metrics.pop("rank_4_score_gap")
+            metrics["uniform_challenger_win_rate"] = (gain > 0).float().mean()
+            metrics["uniform_challenger_positive_regret"] = weighted_mean(
+                gain.clamp_min(0), weights
             )
     return main, route, metrics
 
@@ -398,6 +406,13 @@ class NNUE(nn.Module):
         train_params = [group for group in train_params if len(group["params"]) > 0]
 
         return self.optimizer_wrapper.configure_optimizers(train_params)
+
+    def enable_router_only_training(self):
+        # Keep the original groups so AdamW can load its checkpoint. With no
+        # gradient, AdamW skips evaluator parameters, including weight decay.
+        self.model.requires_grad_(False)
+        self.model.router.requires_grad_(True)
+        self.model.router.probe_outside_top_four = True
 
     # --- train / eval switch ---
     def train(self, mode: bool = True):
@@ -749,6 +764,8 @@ class NNUE(nn.Module):
                 if self.training and self.model.router.soft_bias == "persistent"
                 else None,
                 record_gap_loss=record_gap_loss,
+                uniform_challenger=self.training
+                and self.model.router.probe_outside_top_four,
             )
             metrics["controller_forced"] = prediction.route.forced.float().mean()
             metrics["dispatch_export_disagreement"] = (

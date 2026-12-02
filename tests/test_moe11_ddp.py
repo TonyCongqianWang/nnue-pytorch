@@ -16,7 +16,7 @@ def ddp_worker(rank, store, checkpoint):
     )
     try:
 
-        def create_trainer():
+        def create_trainer(router_only=False):
             model = make_nnue(
                 moe11_candidates=4,
                 moe11_exploration=0.0,
@@ -25,6 +25,8 @@ def ddp_worker(rank, store, checkpoint):
                 moe11_soft_bias="persistent",
             )
             optimizer, schedulers = model.configure_optimizers()
+            if router_only:
+                model.enable_router_only_training()
             if isinstance(optimizer, list):
                 (optimizer,) = optimizer
             return SimpleTrainer(
@@ -129,6 +131,25 @@ def ddp_worker(rank, store, checkpoint):
             for route in ("raw", "batch_solve", "export_bias"):
                 assert 1 <= float(row[f"val_heldout_{route}_rank"]) <= 64
                 assert float(row[f"val_heldout_{route}_regret"]) >= 0
+
+        frozen = create_trainer(router_only=True)
+        frozen.load_checkpoint(str(checkpoint))
+        params = dict(frozen.model.model.named_parameters())
+        before = {name: p.detach().clone() for name, p in params.items()}
+        assert all(
+            p.requires_grad == name.startswith("router.") for name, p in params.items()
+        )
+        for seed in (3, 4):
+            run(frozen, seed)
+        changed = [
+            name for name, p in params.items() if not torch.equal(p, before[name])
+        ]
+        assert changed and all(name.startswith("router.") for name in changed)
+        for name in changed:
+            p = params[name]
+            remote = p.detach().clone()
+            dist.broadcast(remote, src=0)
+            torch.testing.assert_close(remote, p, rtol=0, atol=0)
     finally:
         dist.destroy_process_group()
 

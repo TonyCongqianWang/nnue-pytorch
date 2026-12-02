@@ -694,6 +694,21 @@ def test_restore_probe_rng_and_center_disabled_controller():
         JointRouter(1.0, True, 0, 0x32B5E387).load_state_dict(state)
 
 
+def test_router_only_uniform_probe_excludes_ranked_four_and_replays():
+    router = JointRouter(0.0, False, 10, 0xAB005CEF, num_candidates=4)
+    logits = torch.arange(EXPERTS).float().repeat(256, 1)
+    ranked, *_ = router.select(logits, training=False)
+    router.probe_outside_top_four = True
+    state = copy.deepcopy(router.state_dict())
+    explored, *_ = router.select(logits, training=True)
+    assert torch.equal(explored[:, :3], ranked[:, :3])
+    assert not (explored[:, -1:] == ranked).any()
+    assert explored[:, -1].unique().numel() > 1
+    assert torch.equal(router.select(logits, training=False)[0], ranked)
+    router.load_state_dict(state)
+    assert torch.equal(router.select(logits, training=True)[0], explored)
+
+
 def test_compile_parity_and_static_tensor_payload():
     torch.manual_seed(14)
     eager = make_nnue(moe11_candidates=4, moe11_exploration=0.0, moe11_probe_chunk=11)

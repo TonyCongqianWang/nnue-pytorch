@@ -1,3 +1,4 @@
+import hashlib
 import os
 import random
 import signal
@@ -137,6 +138,15 @@ def _normalize_optimizer_and_schedulers(optimizer_and_schedulers):
         normalized_schedulers.append(sch)
 
     return optimizer, normalized_schedulers
+
+
+def frozen_evaluator_digest(model):
+    digest = hashlib.sha256()
+    for parameter in model.parameters():
+        if not parameter.requires_grad:
+            data = parameter.detach().cpu().contiguous().view(torch.uint8).numpy()
+            digest.update(data)
+    return digest.hexdigest()
 
 
 def prepare_stack_table(args) -> None:
@@ -408,6 +418,8 @@ def main():
     optimizer, schedulers = _normalize_optimizer_and_schedulers(
         optimizer_and_schedulers
     )
+    if args.moe11_router_only:
+        nnue.enable_router_only_training()
 
     refresh_rate = max(1, (args.num_batches_per_epoch + 4) // 5)
     nan_callback = TerminateOnNaN()
@@ -423,13 +435,16 @@ def main():
             rank=rank,
             world_size=world_size,
         ),
-        WeightClipper(input_clipping_interval=args.input_clipping_interval),
         checkpoint_manager,
         SimpleLineLogger(refresh_rate=refresh_rate),
         DataLoaderBottleneckMonitor(train, num_workers=actual_workers),
         TimeLimit(args.max_time),
         nan_callback,
     ]
+    if not args.moe11_router_only:
+        trainer_callbacks.insert(
+            1, WeightClipper(input_clipping_interval=args.input_clipping_interval)
+        )
     if 0 <= args.swa_start_epoch < args.max_epochs:
         swa_callback = ExplicitSWA(args.swa_start_epoch, tb_logger.log_dir)
         trainer_callbacks.append(swa_callback)
@@ -462,6 +477,8 @@ def main():
 
     if args.resume_from_checkpoint:
         trainer.load_checkpoint(args.resume_from_checkpoint)
+    if args.moe11_router_only and nnue.model.router.num_candidates != 4:
+        raise ValueError("MOE11 router-only training requires a Soft4 checkpoint")
 
     if trainer.routing_diagnostics is not None:
         trainer.routing_diagnostics.write_settings(
@@ -486,7 +503,31 @@ def main():
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
+    evaluator_digest = None
+    if args.moe11_router_only:
+        if rank == 0:
+            evaluator_digest = frozen_evaluator_digest(nnue.model)
+            print(
+                f"[MOE11 router-only] step={trainer.global_step} "
+                f"frozen_evaluator_sha256={evaluator_digest} "
+                "training_challengers=two ranked and one uniform outside top four",
+                flush=True,
+            )
+        trainer.validate(val, max_batches=8, routing_scope="router_only_start")
+
     trainer.fit(train, val)
+
+    if evaluator_digest is not None:
+        final_digest = frozen_evaluator_digest(nnue.model)
+        print(
+            f"[MOE11 router-only] step={trainer.global_step} "
+            f"frozen_evaluator_sha256={final_digest}",
+            flush=True,
+        )
+        if final_digest != evaluator_digest:
+            raise RuntimeError(
+                "Frozen MOE11 evaluator changed during router-only training"
+            )
 
     if checkpoint_writer is not None:
         checkpoint_writer.flush()

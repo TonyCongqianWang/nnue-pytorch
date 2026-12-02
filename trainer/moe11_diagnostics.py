@@ -201,6 +201,15 @@ class RoutingDiagnostics:
             "training log batches (soft scores)", train_gap_loss.cpu()
         )
         print_gap_loss_summary("validation (dispatch scores)", self.val_gap_loss.cpu())
+        if "uniform_challenger_win_rate" in self.train_metrics:
+            print(
+                "[MOE11 uniform challenger] "
+                f"win={self.train_metrics['uniform_challenger_win_rate']:.2%} "
+                f"mean_positive_gain="
+                f"{self.train_metrics['uniform_challenger_positive_regret']:.5g} "
+                f"score_gap={self.train_metrics['uniform_challenger_score_gap']:.4f}",
+                flush=True,
+            )
         if "heldout_raw_rank" in metrics:
             routes = (
                 ("raw", "raw"),

@@ -97,6 +97,7 @@ class JointRouter(nn.Module):
         self.bias_span = bias_span
         self.z_loss_weight = z_loss_weight
         self.num_candidates = num_candidates
+        self.probe_outside_top_four = False
         self.balance_source = balance_source
         self.bias_decay = bias_decay
         self.soft_bias = soft_bias
@@ -156,6 +157,8 @@ class JointRouter(nn.Module):
             self.z_loss_weight = 0.0
         if not hasattr(self, "num_candidates"):
             self.num_candidates = 2
+        if not hasattr(self, "probe_outside_top_four"):
+            self.probe_outside_top_four = False
         if not hasattr(self, "balance_source"):
             self.balance_source = "ema"
             self.bias_decay = 1.0
@@ -262,7 +265,10 @@ class JointRouter(nn.Module):
             challengers = remaining.argmax(dim=1, keepdim=True)
         else:
             challengers = remaining.topk(self.num_candidates - 1, dim=1).indices
-        if training and self.num_candidates == 2 and self.exploration:
+        if training and (
+            self.probe_outside_top_four
+            or (self.num_candidates == 2 and self.exploration)
+        ):
             distributed = dist.is_available() and dist.is_initialized()
             rank = dist.get_rank() if distributed else 0
             # A saved counter and base seed define a fresh stream per rank and
@@ -270,15 +276,34 @@ class JointRouter(nn.Module):
             generator = torch.Generator(device=logits.device).manual_seed(
                 (self.seed + 0x9E3779B97F4A7C15 * self.probe_step + rank) % 2**64
             )
-            random_id = torch.randint(
-                EXPERTS - 1, primary.shape, device=primary.device, generator=generator
-            )
-            random_id = random_id + (random_id >= primary)
-            explore = (
-                torch.rand(primary.shape, device=primary.device, generator=generator)
-                < self.exploration
-            )
-            challengers = torch.where(explore[:, None], random_id[:, None], challengers)
+            if self.probe_outside_top_four:
+                excluded = torch.cat((primary[:, None], challengers), dim=1)
+                random_id = torch.randint(
+                    EXPERTS - 4,
+                    primary.shape,
+                    device=primary.device,
+                    generator=generator,
+                )
+                for blocked in excluded.sort(dim=1).values.unbind(dim=1):
+                    random_id = random_id + (random_id >= blocked)
+                challengers = torch.cat((challengers[:, :2], random_id[:, None]), dim=1)
+            else:
+                random_id = torch.randint(
+                    EXPERTS - 1,
+                    primary.shape,
+                    device=primary.device,
+                    generator=generator,
+                )
+                random_id = random_id + (random_id >= primary)
+                explore = (
+                    torch.rand(
+                        primary.shape, device=primary.device, generator=generator
+                    )
+                    < self.exploration
+                )
+                challengers = torch.where(
+                    explore[:, None], random_id[:, None], challengers
+                )
         if training:
             counts = torch.zeros_like(self.primary_counts).repeat(2, 1)
             counts[0].scatter_add_(0, primary, torch.ones_like(primary))

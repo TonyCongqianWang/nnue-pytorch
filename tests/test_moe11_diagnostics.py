@@ -4,7 +4,7 @@ import json
 import torch
 from test_moe11 import make_batch, make_nnue
 
-from model.modules.moe11_gap import gap_loss_histogram
+from model.modules.moe11_gap import gap_loss_histogram, temperature_gradient_agreement
 from trainer.moe11_diagnostics import RoutingDiagnostics
 
 
@@ -18,6 +18,28 @@ def test_gap_loss_histogram_buckets_signed_gaps_and_weighted_wins():
     assert stats[2].tolist() == [0, 0, 1, 0, 2, 2, 0, 0]
     torch.testing.assert_close(stats[3, [2, 4, 5]], torch.tensor([0.2, 0.6, 1.1]))
     torch.testing.assert_close(stats[4, [2, 4, 5]], torch.tensor([0.2, 0.6, 1.2]))
+
+
+def test_temperature_replay_matches_contexts_across_the_split():
+    contexts = torch.tensor([12, 12, 45])
+    candidates = torch.arange(4).expand(3, -1)
+    scores = torch.tensor([[0.0, -3.0, -5.0, -6.0]]).expand(3, -1)
+    loss = torch.tensor(
+        [[1.0, 0.0, 1.0, 1.0], [1.0, 0.0, 1.0, 1.0], [0.0, 100.0, 0.0, 0.0]]
+    )
+    weight = torch.ones(3, 1)
+    stats = temperature_gradient_agreement(contexts, candidates, scores, loss, weight)
+    torch.testing.assert_close(
+        stats["temperature_same_context_share"], torch.tensor(2 / 3)
+    )
+    assert stats["temperature_agreement_1.00"] > stats["temperature_agreement_0.75"] > 0
+    loss[1] = torch.tensor([0.0, 1.0, 0.0, 0.0])
+    assert (
+        temperature_gradient_agreement(contexts, candidates, scores, loss, weight)[
+            "temperature_agreement_1.00"
+        ]
+        < 0
+    )
 
 
 def test_validation_regret_and_final_summary(tmp_path, monkeypatch, capsys):

@@ -62,6 +62,15 @@ def router_z_loss(logits: Tensor) -> Tensor:
     return ((z - floor) * (z + floor)).mean()
 
 
+def replace_last_with_uniform_probe(ranked_ids: Tensor, generator: torch.Generator):
+    uniform = torch.randint(
+        EXPERTS - 4, ranked_ids.shape[:1], device=ranked_ids.device, generator=generator
+    )
+    for blocked in ranked_ids.sort(dim=1).values.unbind(dim=1):
+        uniform = uniform + (uniform >= blocked)
+    return torch.cat((ranked_ids[:, :3], uniform[:, None]), dim=1)
+
+
 class RouteCandidates(NamedTuple):
     primary: Tensor
     challengers: Tensor
@@ -100,6 +109,7 @@ class JointRouter(nn.Module):
         self.probe_outside_top_four = False
         self.balance_source = balance_source
         self.bias_decay = bias_decay
+        self.bias_update_rate = 0.1
         self.soft_bias = soft_bias
         self.seed = seed
         self.feature_hash = feature_hash
@@ -159,6 +169,8 @@ class JointRouter(nn.Module):
             self.num_candidates = 2
         if not hasattr(self, "probe_outside_top_four"):
             self.probe_outside_top_four = False
+        if not hasattr(self, "bias_update_rate"):
+            self.bias_update_rate = 0.1
         if not hasattr(self, "balance_source"):
             self.balance_source = "ema"
             self.bias_decay = 1.0
@@ -177,6 +189,7 @@ class JointRouter(nn.Module):
             "num_candidates": self.num_candidates,
             "balance_source": self.balance_source,
             "bias_decay": self.bias_decay,
+            "bias_update_rate": self.bias_update_rate,
             "soft_bias": self.soft_bias,
         }
 
@@ -191,6 +204,7 @@ class JointRouter(nn.Module):
         self.num_candidates = state.get("num_candidates", 2)
         self.balance_source = state.get("balance_source", "ema")
         self.bias_decay = state.get("bias_decay", 1.0)
+        self.bias_update_rate = state.get("bias_update_rate", 0.1)
         self.soft_bias = state.get("soft_bias", "dispatch")
 
     def _load_from_state_dict(self, *args, **kwargs):
@@ -277,16 +291,10 @@ class JointRouter(nn.Module):
                 (self.seed + 0x9E3779B97F4A7C15 * self.probe_step + rank) % 2**64
             )
             if self.probe_outside_top_four:
-                excluded = torch.cat((primary[:, None], challengers), dim=1)
-                random_id = torch.randint(
-                    EXPERTS - 4,
-                    primary.shape,
-                    device=primary.device,
-                    generator=generator,
-                )
-                for blocked in excluded.sort(dim=1).values.unbind(dim=1):
-                    random_id = random_id + (random_id >= blocked)
-                challengers = torch.cat((challengers[:, :2], random_id[:, None]), dim=1)
+                ranked_ids = torch.cat((primary[:, None], challengers), dim=1)
+                challengers = replace_last_with_uniform_probe(ranked_ids, generator)[
+                    :, 1:
+                ]
             else:
                 random_id = torch.randint(
                     EXPERTS - 1,
@@ -322,7 +330,7 @@ class JointRouter(nn.Module):
             self.last_dispatch_bias.copy_(dispatch)
             self.last_starting_bias.copy_(persistent)
             self.last_solved_bias.copy_(solved)
-            self.bias.copy_(center(persistent.lerp(solved, 0.1)))
+            self.bias.copy_(center(persistent.lerp(solved, self.bias_update_rate)))
             self.probe_step += 1
         forced = primary != logits.argmax(dim=1)
         disagreement = (

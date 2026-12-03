@@ -6,8 +6,8 @@ from torchmetrics import MeanMetric, MetricCollection
 from .config import NNUEConfig
 from .lambda_utils import LambdaController
 from .model import CandidatePredictions, NNUEModel
-from .modules.moe11 import EXPERTS
-from .modules.moe11_gap import gap_loss_histogram
+from .modules.moe11 import EXPERTS, replace_last_with_uniform_probe
+from .modules.moe11_gap import gap_loss_histogram, temperature_gradient_agreement
 
 
 def _get_parameters(
@@ -617,6 +617,26 @@ class NNUE(nn.Module):
             costs = unreduced_sf_loss(predictions * scale, target, params)
             best_cost = costs.amin(dim=1, keepdim=True)
             metrics = {}
+            if router.probe_outside_top_four:
+                # Replay training's candidate selection on the fixed sample
+                # without updating the controller or evaluating another stack.
+                persistent = router.starting_bias()
+                dispatch = solved if router.dispatch_policy == "batch" else persistent
+                hard_scores = logits + dispatch
+                primary = hard_scores.argmax(dim=1, keepdim=True)
+                other = hard_scores.scatter(1, primary, -torch.inf).topk(3, dim=1)
+                ranked = torch.cat((primary, other.indices), dim=1)
+                generator = torch.Generator(device=logits.device).manual_seed(
+                    router.seed
+                )
+                candidates = replace_last_with_uniform_probe(ranked, generator)
+                bias = persistent if router.soft_bias == "persistent" else dispatch
+                scores = (logits + bias).gather(1, candidates)
+                metrics.update(
+                    temperature_gradient_agreement(
+                        sample[-1], candidates, scores, costs, weights
+                    )
+                )
             for name, routed in (
                 ("raw", raw.argmax(dim=1)),
                 ("batch_solve", live),

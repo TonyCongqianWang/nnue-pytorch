@@ -8,7 +8,12 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
-from model.modules.moe11_gap import GAP_BINS, GAP_EDGES, GAP_STAT_COUNT
+from model.modules.moe11_gap import (
+    GAP_BINS,
+    GAP_EDGES,
+    GAP_STAT_COUNT,
+    REPLAY_TEMPERATURES,
+)
 from model.utils.moe11_profile import routing_profile
 
 
@@ -208,6 +213,17 @@ class RoutingDiagnostics:
                 f"mean_positive_gain="
                 f"{self.train_metrics['uniform_challenger_positive_regret']:.5g} "
                 f"score_gap={self.train_metrics['uniform_challenger_score_gap']:.4f}",
+                flush=True,
+            )
+        if "temperature_same_context_share" in metrics:
+            agreement = " ".join(
+                f"T={temp:g}:{metrics[f'temperature_agreement_{temp:.2f}']:+.3e}"
+                for temp in REPLAY_TEMPERATURES
+            )
+            print(
+                "[MOE11 temperature replay] "
+                f"same_context_share={metrics['temperature_same_context_share']:.1%} "
+                f"heldout_gradient_agreement {agreement}",
                 flush=True,
             )
         if "heldout_raw_rank" in metrics:

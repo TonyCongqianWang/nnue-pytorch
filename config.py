@@ -89,6 +89,12 @@ class TrainingConfig:
     moe11_router_only: bool = False
     """Continue Soft4 from a checkpoint with the evaluator frozen and one uniform challenger outside the top four."""
 
+    moe11_router_only_bias_retention: float | None = None
+    """Override the checkpoint's persistent-bias retention for a router-only continuation."""
+
+    moe11_router_only_bias_update_rate: float | None = None
+    """Override the weight of the batch solution in the router-only persistent-bias update."""
+
     network_save_period: int = 20
     """Number of epochs between network snapshots. None to disable."""
 
@@ -137,6 +143,17 @@ class TrainingConfig:
                 "check_val_every_n_epoch has to be >= 1, "
                 f"got {self.check_val_every_n_epoch}."
             )
+        for value in (
+            self.moe11_router_only_bias_retention,
+            self.moe11_router_only_bias_update_rate,
+        ):
+            if value is not None and (
+                not self.moe11_router_only or not 0 <= value <= 1
+            ):
+                raise ValueError(
+                    "Bias retention and update overrides require router-only training "
+                    "and a value between zero and one"
+                )
         if self.moe11_router_only:
             model = self.nnue_config.model_config
             if not model.moe11 or model.moe11_candidates != 4:

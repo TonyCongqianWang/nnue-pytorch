@@ -477,8 +477,15 @@ def main():
 
     if args.resume_from_checkpoint:
         trainer.load_checkpoint(args.resume_from_checkpoint)
-    if args.moe11_router_only and nnue.model.router.num_candidates != 4:
-        raise ValueError("MOE11 router-only training requires a Soft4 checkpoint")
+    if args.moe11_router_only:
+        router = nnue.model.router
+        if router.num_candidates != 4:
+            raise ValueError("MOE11 router-only training requires a Soft4 checkpoint")
+        # A previous checkpoint carries its own controller settings.
+        if args.moe11_router_only_bias_retention is not None:
+            router.bias_decay = args.moe11_router_only_bias_retention
+        if args.moe11_router_only_bias_update_rate is not None:
+            router.bias_update_rate = args.moe11_router_only_bias_update_rate
 
     if trainer.routing_diagnostics is not None:
         trainer.routing_diagnostics.write_settings(
@@ -510,6 +517,8 @@ def main():
             print(
                 f"[MOE11 router-only] step={trainer.global_step} "
                 f"frozen_evaluator_sha256={evaluator_digest} "
+                f"bias_retention={router.bias_decay:g} "
+                f"bias_update_rate={router.bias_update_rate:g} "
                 "training_challengers=two ranked and one uniform outside top four",
                 flush=True,
             )

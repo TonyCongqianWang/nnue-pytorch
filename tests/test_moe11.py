@@ -709,6 +709,27 @@ def test_router_only_uniform_probe_excludes_ranked_four_and_replays():
     assert torch.equal(router.select(logits, training=True)[0], explored)
 
 
+def test_persistent_bias_update_rate_is_applied_and_restored(monkeypatch):
+    router = JointRouter(0.0, True, 10, 0xAB005CEF, bias_decay=0.98)
+    router.bias_update_rate = 0.05
+    with torch.no_grad():
+        router.bias.copy_(torch.linspace(-1, 1, EXPERTS))
+    starting = router.starting_bias()
+    solved = torch.linspace(2, -2, EXPERTS)
+    monkeypatch.setattr(router, "batch_bias", lambda logits, record: solved)
+    router.select(torch.zeros(8, EXPERTS), training=True)
+    torch.testing.assert_close(router.bias, starting.lerp(solved, 0.05))
+
+    resumed = JointRouter(0.0, True, 10, 0xAB005CEF)
+    resumed.load_state_dict(router.state_dict())
+    assert resumed.bias_decay == 0.98
+    assert resumed.bias_update_rate == 0.05
+    legacy = router.state_dict()
+    legacy["_extra_state"].pop("bias_update_rate")
+    resumed.load_state_dict(legacy)
+    assert resumed.bias_update_rate == 0.1
+
+
 def test_compile_parity_and_static_tensor_payload():
     torch.manual_seed(14)
     eager = make_nnue(moe11_candidates=4, moe11_exploration=0.0, moe11_probe_chunk=11)

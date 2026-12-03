@@ -150,6 +150,12 @@ def ddp_worker(rank, store, checkpoint):
             remote = p.detach().clone()
             dist.broadcast(remote, src=0)
             torch.testing.assert_close(remote, p, rtol=0, atol=0)
+        frozen.validate([val])
+        if rank == 0:
+            with (checkpoint.parent / "run" / "routing-history.csv").open() as f:
+                row = list(csv.DictReader(f))[-1]
+            assert 0 <= float(row["val_temperature_same_context_share"]) <= 1
+            assert row["val_temperature_agreement_1.00"]
     finally:
         dist.destroy_process_group()
 

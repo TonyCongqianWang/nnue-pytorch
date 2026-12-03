@@ -37,7 +37,7 @@ All selected experts share one draw of lambda and one set of targets and
 sample weights. Each prediction gets its own QP asymmetry
 calculation. The master reduction gives `L_main = sum(w * ell_a) / sum(w)`.
 The routing loss is the weighted mean of the expected detached task cost under
-`softmax((logits + detached_dispatch_bias)[candidates] / T)`. In each example
+`softmax(raw_logits[candidates] / T)`. In each example
 the derivative on the score of candidate `i` is
 
 ```
@@ -57,40 +57,34 @@ gradient while keeping the z-loss at its configured weight.
 surrogate and z-loss train the router. DDP receives the predictions, live
 candidate scores and the z-loss from its wrapped forward. Loss
 normalization follows master's per-rank reduction and DDP gradient averaging.
+On the last training batch before scheduled validation, the trainer logs the
+two weighted router-gradient norms, their ratio and cosine similarity. It
+averages each gradient over ranks before measuring it and reuses the expert
+losses from the training batch.
 
 ## Dispatch and export
 
 Four detached quantile sweeps solve one bias per training batch, using rank-zero
-gather and broadcast for DDP. The EMA-ranked power target uses exponent 0.55.
-With smoothed EMA share `e` and power target `q`, the fraction of the gap
-from the current batch share to the target is
-`0.40 + 0.60 * clamp(1 - (e / q)^2, 0, 1)`. EMA smoothing mixes in 0.01 uniform
-traffic. Fresh runs disable both hard span caps with
-`--moe11-score-range 0` and `--moe11-bias-span 0`. Hard dispatch and the
-candidate probabilities use the same raw logits plus the solved bias. The
-persistent inference bias moves 10% toward the solved bias. The bias-corrected
-traffic EMA uses decay 0.90 and the global actual primary share. Both biases
-are centered, including at restore. Older checkpoints restore the score
-transform they were saved with, the historical 4.0 bias span cap, and zero
-z-loss when those newer settings are absent.
-Real primary and probe counts are kept separately. The optional
-`--moe11-dispatch=persistent` ablation uses the pre-update persistent bias
-for the primary and candidate probabilities. It still solves the batch and updates
-the persistent bias for the next batch.
+gather and broadcast for DDP. The power target for expert ID `i` is
+proportional to `(i + 1)^-0.55`. The current batch share `a` is measured
+under the decayed persistent bias. The fraction of the gap toward target
+`q` is `0.50 + 0.50 * clamp(1 - a / q, 0, 1)`.
+The default batch dispatch uses the solved bias to select the hard primary and
+challengers. The persistent dispatch ablation uses the starting bias for
+selection and still solves the batch. The stored bias moves from the starting
+bias toward the solution by the configured update rate. Validation and export
+use the stored bias. The bias-corrected traffic EMA and primary and probe
+counts are recorded for diagnostics.
 
-The controller diagnostic recipe uses `--moe11-balance-source batch`,
-`--moe11-bias-decay 0.998`, and `--moe11-soft-bias persistent`. Each solve starts
-from 0.998 times the centered persistent bias. It ranks experts by unsmoothed
-traffic under that starting bias and uses the same power exponent of 0.55.
-The fraction of the gap from batch share `a` to power target `q` is
-`0.40 + 0.60 * clamp(1 - a / q, 0, 1)`. The hard primary and challengers use
-the solved bias. The routing loss evaluates those candidates with the decayed
-pre-solve bias. The stored bias moves 10% from the decayed starting bias toward
-the solution. Validation and export use the stored bias, and EMA traffic is
-logged as telemetry. The diagnostic recipe uses z-loss weight `0.0002`.
+The controller diagnostic recipe uses `--moe11-bias-decay 0.98`,
+`--moe11-bias-update-rate 0.05`, and z-loss weight `0.0002`. Fresh runs
+disable both hard span caps with `--moe11-score-range 0` and
+`--moe11-bias-span 0`. Both biases are centered, including at restore. Older
+checkpoints restore the score transform they were saved with, the historical
+4.0 bias span cap and zero z-loss when those settings are absent.
 
 The nettest recipe uses `--moe11-candidates 4`, `--moe11-exploration 0`,
-`alpha=1.4` and `T=0.75`. Soft4 probes the next three experts in biased score
+`alpha=3.6` and `T=0.75`. Soft4 probes the next three experts in biased score
 order. The trainer's default Soft2 uses one challenger with an optional
 uniform probe rate, `alpha=1` and `T=1`. The checkpoint saves the candidate
 count, probe seed and step counter,

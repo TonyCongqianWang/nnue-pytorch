@@ -42,6 +42,20 @@ def write_csv(path, fields, rows):
     pending.replace(path)
 
 
+def router_gradient_metrics(gradients, world_size):
+    if world_size > 1:
+        dist.all_reduce(gradients)
+        gradients /= world_size
+    routing, z = gradients.unbind()
+    routing_norm, z_norm = gradients.norm(dim=1).unbind()
+    return {
+        "routing_grad_norm": routing_norm,
+        "z_loss_grad_norm": z_norm,
+        "routing_to_z_grad_ratio": routing_norm / z_norm,
+        "routing_z_grad_cosine": torch.dot(routing, z) / (routing_norm * z_norm),
+    }
+
+
 def print_gap_loss_summary(label, stats):
     counts, weights, win_weights, signed_gains, positive_gains = stats.tolist()
     total = sum(counts)
@@ -203,9 +217,18 @@ class RoutingDiagnostics:
                 flush=True,
             )
         print_gap_loss_summary(
-            "training log batches (soft scores)", train_gap_loss.cpu()
+            "training log batches (raw scores)", train_gap_loss.cpu()
         )
-        print_gap_loss_summary("validation (dispatch scores)", self.val_gap_loss.cpu())
+        print_gap_loss_summary("validation (raw scores)", self.val_gap_loss.cpu())
+        if "routing_grad_norm" in self.train_metrics:
+            print(
+                "[MOE11 router gradients] "
+                f"weighted_routing={self.train_metrics['routing_grad_norm']:.5g} "
+                f"weighted_z={self.train_metrics['z_loss_grad_norm']:.5g} "
+                f"ratio={self.train_metrics['routing_to_z_grad_ratio']:.4f} "
+                f"cosine={self.train_metrics['routing_z_grad_cosine']:+.4f}",
+                flush=True,
+            )
         if "uniform_challenger_win_rate" in self.train_metrics:
             print(
                 "[MOE11 uniform challenger] "
@@ -267,40 +290,39 @@ class RoutingDiagnostics:
                 f"actual={l1_actual:.4f} persistent_span={bias_span:.4f}",
                 flush=True,
             )
-            if self.router.balance_source == "batch":
-                persistent = self.router.bias
-                solved = self.router.last_solved_bias
-                correction = solved - self.router.last_starting_bias
-                names = (
-                    "persistent_bias_rms",
-                    "solved_bias_span",
-                    "solved_bias_rms",
-                    "bias_correction_rms",
+            persistent = self.router.bias
+            solved = self.router.last_solved_bias
+            correction = solved - self.router.last_starting_bias
+            names = (
+                "persistent_bias_rms",
+                "solved_bias_span",
+                "solved_bias_rms",
+                "bias_correction_rms",
+            )
+            values = torch.stack(
+                (
+                    persistent.square().mean().sqrt(),
+                    solved.max() - solved.min(),
+                    solved.square().mean().sqrt(),
+                    correction.square().mean().sqrt(),
                 )
-                values = torch.stack(
-                    (
-                        persistent.square().mean().sqrt(),
-                        solved.max() - solved.min(),
-                        solved.square().mean().sqrt(),
-                        correction.square().mean().sqrt(),
+            ).tolist()
+            bias_metrics = dict(zip(names, values))
+            if "promoted_primary_soft_mass" in self.train_metrics:
+                promoted = self.train_metrics["controller_forced"]
+                bias_metrics["train_last_promoted_primary_fraction"] = promoted
+                if promoted:
+                    bias_metrics["train_last_promoted_primary_soft_probability"] = (
+                        self.train_metrics["promoted_primary_soft_mass"] / promoted
                     )
-                ).tolist()
-                bias_metrics = dict(zip(names, values))
-                if "promoted_primary_soft_mass" in self.train_metrics:
-                    promoted = self.train_metrics["dispatch_export_disagreement"]
-                    bias_metrics["train_last_promoted_primary_fraction"] = promoted
-                    if promoted:
-                        bias_metrics["train_last_promoted_primary_soft_probability"] = (
-                            self.train_metrics["promoted_primary_soft_mass"] / promoted
-                        )
-                solver_metrics.update(bias_metrics)
-                print(
-                    "[MOE11 bias correction] "
-                    + " ".join(
-                        f"{name}={value:.5g}" for name, value in bias_metrics.items()
-                    ),
-                    flush=True,
-                )
+            solver_metrics.update(bias_metrics)
+            print(
+                "[MOE11 bias correction] "
+                + " ".join(
+                    f"{name}={value:.5g}" for name, value in bias_metrics.items()
+                ),
+                flush=True,
+            )
         row = {
             "epoch": epoch,
             "step": step,

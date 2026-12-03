@@ -6,7 +6,7 @@ from torchmetrics import MeanMetric, MetricCollection
 from .config import NNUEConfig
 from .lambda_utils import LambdaController
 from .model import CandidatePredictions, NNUEModel
-from .modules.moe11 import EXPERTS, replace_last_with_uniform_probe
+from .modules.moe11 import EXPERTS, replace_last_with_uniform_probe, router_z_loss
 from .modules.moe11_gap import gap_loss_histogram, temperature_gradient_agreement
 
 
@@ -125,6 +125,7 @@ def calculate_moe11_losses(
     promoted_primary=None,
     record_gap_loss=False,
     uniform_challenger=False,
+    record_router_gradients=False,
 ):
     target, weights = sf_loss_targets(
         score.float(), outcome.float(), loss_params, actual_lambda
@@ -204,6 +205,10 @@ def calculate_moe11_losses(
         if record_gap_loss:
             metrics["gap_loss"] = gap_loss_histogram(
                 candidate_scores, primary_cost - challenger_cost, weights
+            )
+        if record_router_gradients:
+            metrics["gradient_costs"] = torch.cat(
+                (primary_cost, challenger_cost, weights), dim=1
             )
         if uniform_challenger:
             gain = primary_cost - challenger_cost[:, -1:]
@@ -527,22 +532,70 @@ class NNUE(nn.Module):
     # --- Training step implementation ---
 
     def train_step(
-        self, batch, current_epoch, global_step, *, forward=None, record_gap_loss=False
+        self,
+        batch,
+        current_epoch,
+        global_step,
+        *,
+        forward=None,
+        record_gap_loss=False,
+        record_router_gradients=False,
     ):
         _ = current_epoch
         predictions = self.predict_batch(
             batch, global_step, forward=forward, update_routes=True
         )
         main, total, metrics = self.compute_losses(
-            predictions, batch, global_step, record_gap_loss=record_gap_loss
+            predictions,
+            batch,
+            global_step,
+            record_gap_loss=record_gap_loss,
+            record_router_gradients=record_router_gradients,
         )
         self.loss_metrics["train_loss_epoch"].update(main.detach())
+        costs = metrics.pop("gradient_costs", None)
+        gradients = (
+            self.router_gradient_components(batch[-1], predictions.route, costs)
+            if costs is not None
+            else None
+        )
         return {
             "loss": total,
             "train_loss": main.detach(),
             "routing_gap_loss": metrics.pop("gap_loss", None),
+            "routing_gradients": gradients,
             "routing": metrics,
         }
+
+    @torch.compiler.disable
+    @torch.enable_grad()
+    def router_gradient_components(self, contexts, route, costs):
+        router = self.model.router
+        mc = self.config.model_config
+        # Detached leaves keep the replay outside DDP and leave real gradients
+        # untouched. Expert outputs, targets and selected IDs are reused.
+        fields = tuple(
+            field.weight.detach().requires_grad_() for field in router.fields
+        )
+        raw = router.raw_logits(contexts, fields)
+        ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
+        routing, _ = soft_route_loss(
+            raw.gather(1, ids),
+            costs[:, :1],
+            costs[:, 1:-1],
+            costs[:, -1:],
+            mc.moe11_temperature,
+        )
+        route_grads = torch.autograd.grad(
+            mc.moe11_alpha * routing, fields, retain_graph=True
+        )
+        z_grads = torch.autograd.grad(router.z_loss_weight * router_z_loss(raw), fields)
+        return torch.stack(
+            [
+                torch.cat([g.flatten() for g in gradients])
+                for gradients in (route_grads, z_grads)
+            ]
+        )
 
     @torch.no_grad()
     def val_step(self, batch, current_epoch, global_step):
@@ -589,8 +642,7 @@ class NNUE(nn.Module):
         # sampled per-example lambda values and the current warmup phase.
         if self._routing_sample is None:
             self._routing_sample = tuple(t[:512].clone() for t in batch)
-            if self.model.router.balance_source == "batch":
-                self._routing_sample_contexts = batch[-1].clone()
+            self._routing_sample_contexts = batch[-1].clone()
         sample = self._routing_sample
         _, _, _, _, outcome, score, _ = sample
         actual_lambda = self.current_lambda
@@ -602,90 +654,71 @@ class NNUE(nn.Module):
         target, weights = sf_loss_targets(score, outcome, params, actual_lambda)
         scale = self.model.quantization.nnue2score
         quantization = self.quantization_flags(current_step)
-        if self.model.router.balance_source == "batch":
-            router = self.model.router
-            raw = router.raw_logits(sample[-1])
-            logits = router.dispatch_logits(raw)
-            frozen = router.inference_ids(sample[-1])
-            # Solve on a full batch while scoring every expert on its fixed subset.
-            solved = router.batch_bias(router(self._routing_sample_contexts))
-            live = (logits + solved).argmax(dim=1)
-            ft = self.model.forward_ft(*sample[:4], *quantization)
-            ids = torch.arange(EXPERTS, device=ft.device).expand(len(ft), -1)
-            prepared = self.model.layer_stacks.prepare(quantization[1])
-            predictions = self.model.probe_stacks(ft, ids, *quantization, prepared)
-            costs = unreduced_sf_loss(predictions * scale, target, params)
-            best_cost = costs.amin(dim=1, keepdim=True)
-            metrics = {}
-            if router.probe_outside_top_four:
-                # Replay training's candidate selection on the fixed sample
-                # without updating the controller or evaluating another stack.
-                persistent = router.starting_bias()
-                dispatch = solved if router.dispatch_policy == "batch" else persistent
-                hard_scores = logits + dispatch
-                primary = hard_scores.argmax(dim=1, keepdim=True)
-                other = hard_scores.scatter(1, primary, -torch.inf).topk(3, dim=1)
-                ranked = torch.cat((primary, other.indices), dim=1)
-                generator = torch.Generator(device=logits.device).manual_seed(
-                    router.seed
-                )
-                candidates = replace_last_with_uniform_probe(ranked, generator)
-                bias = persistent if router.soft_bias == "persistent" else dispatch
-                scores = (logits + bias).gather(1, candidates)
-                metrics.update(
-                    temperature_gradient_agreement(
-                        sample[-1], candidates, scores, costs, weights
-                    )
-                )
-            for name, routed in (
-                ("raw", raw.argmax(dim=1)),
-                ("batch_solve", live),
-                ("export_bias", frozen),
-            ):
-                chosen = costs.gather(1, routed[:, None])
-                rank = (
-                    1
-                    + (costs < chosen).sum(dim=1, keepdim=True)
-                    + ((costs == chosen).sum(dim=1, keepdim=True) - 1) * 0.5
-                )
-                metrics[f"heldout_{name}_loss"] = weighted_mean(chosen, weights)
-                metrics[f"heldout_{name}_rank"] = weighted_mean(rank, weights)
-                metrics[f"heldout_{name}_top16"] = weighted_mean(
-                    (rank <= 16).float(), weights
-                )
-                metrics[f"heldout_{name}_regret"] = weighted_mean(
-                    chosen - best_cost, weights
-                )
-            top = raw.topk(2, dim=1).values
-            bottom, bottom_ids = raw.topk(2, dim=1, largest=False)
-            gap_quantile = raw.new_tensor(0.95)
-            minimum_counts = bottom_ids[:, 0].bincount(minlength=EXPERTS)
-            if dist.is_available() and dist.is_initialized():
-                dist.all_reduce(minimum_counts)
-            minimum_id = minimum_counts.argmax()
+        router = self.model.router
+        raw = router.raw_logits(sample[-1])
+        logits = router.dispatch_logits(raw)
+        frozen = router.inference_ids(sample[-1])
+        # Solve on a full batch while scoring every expert on its fixed subset.
+        solved = router.batch_bias(router(self._routing_sample_contexts))
+        live = (logits + solved).argmax(dim=1)
+        ft = self.model.forward_ft(*sample[:4], *quantization)
+        ids = torch.arange(EXPERTS, device=ft.device).expand(len(ft), -1)
+        prepared = self.model.layer_stacks.prepare(quantization[1])
+        predictions = self.model.probe_stacks(ft, ids, *quantization, prepared)
+        costs = unreduced_sf_loss(predictions * scale, target, params)
+        best_cost = costs.amin(dim=1, keepdim=True)
+        metrics = {}
+        if router.probe_outside_top_four:
+            # Replay training's candidate selection on the fixed sample
+            # without updating the controller or evaluating another stack.
+            persistent = router.starting_bias()
+            dispatch = solved if router.dispatch_policy == "batch" else persistent
+            hard_scores = logits + dispatch
+            primary = hard_scores.argmax(dim=1, keepdim=True)
+            other = hard_scores.scatter(1, primary, -torch.inf).topk(3, dim=1)
+            ranked = torch.cat((primary, other.indices), dim=1)
+            generator = torch.Generator(device=logits.device).manual_seed(router.seed)
+            candidates = replace_last_with_uniform_probe(ranked, generator)
+            scores = raw.gather(1, candidates)
             metrics.update(
-                heldout_raw_top_gap_p95=torch.quantile(
-                    top[:, 0] - top[:, 1], gap_quantile
-                ),
-                heldout_raw_bottom_gap_p95=torch.quantile(
-                    bottom[:, 1] - bottom[:, 0], gap_quantile
-                ),
-                heldout_raw_min_expert=minimum_id.float(),
-                heldout_raw_min_expert_share=minimum_counts.max()
-                / minimum_counts.sum(),
+                temperature_gradient_agreement(
+                    sample[-1], candidates, scores, costs, weights
+                )
             )
-        else:
-            live, frozen, live_y, frozen_y = self.model.compare_dispatch(
-                sample, *quantization
+        for name, routed in (
+            ("raw", raw.argmax(dim=1)),
+            ("batch_solve", live),
+            ("export_bias", frozen),
+        ):
+            chosen = costs.gather(1, routed[:, None])
+            rank = (
+                1
+                + (costs < chosen).sum(dim=1, keepdim=True)
+                + ((costs == chosen).sum(dim=1, keepdim=True) - 1) * 0.5
             )
-            metrics = {
-                "heldout_batch_solve_loss": weighted_mean(
-                    unreduced_sf_loss(live_y * scale, target, params), weights
-                ),
-                "heldout_export_bias_loss": weighted_mean(
-                    unreduced_sf_loss(frozen_y * scale, target, params), weights
-                ),
-            }
+            metrics[f"heldout_{name}_loss"] = weighted_mean(chosen, weights)
+            metrics[f"heldout_{name}_rank"] = weighted_mean(rank, weights)
+            metrics[f"heldout_{name}_top16"] = weighted_mean(
+                (rank <= 16).float(), weights
+            )
+            metrics[f"heldout_{name}_regret"] = weighted_mean(
+                chosen - best_cost, weights
+            )
+        top = raw.topk(2, dim=1).values
+        bottom, bottom_ids = raw.topk(2, dim=1, largest=False)
+        gap_quantile = raw.new_tensor(0.95)
+        minimum_counts = bottom_ids[:, 0].bincount(minlength=EXPERTS)
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(minimum_counts)
+        minimum_id = minimum_counts.argmax()
+        metrics.update(
+            heldout_raw_top_gap_p95=torch.quantile(top[:, 0] - top[:, 1], gap_quantile),
+            heldout_raw_bottom_gap_p95=torch.quantile(
+                bottom[:, 1] - bottom[:, 0], gap_quantile
+            ),
+            heldout_raw_min_expert=minimum_id.float(),
+            heldout_raw_min_expert_share=minimum_counts.max() / minimum_counts.sum(),
+        )
         metrics["heldout_route_disagreement"] = (live != frozen).float().mean()
         if self._previous_frozen_ids is not None:
             metrics["heldout_route_churn"] = (
@@ -748,6 +781,7 @@ class NNUE(nn.Module):
         *,
         validation=False,
         record_gap_loss=False,
+        record_router_gradients=False,
     ):
         _, _, _, _, outcome, score, _ = batch
         pair = isinstance(prediction, CandidatePredictions)
@@ -780,12 +814,11 @@ class NNUE(nn.Module):
                 actual_lambda,
                 mc.moe11_temperature,
                 prediction.route.primary if validation else None,
-                prediction.route.disagreement
-                if self.training and self.model.router.soft_bias == "persistent"
-                else None,
+                prediction.route.forced if self.training else None,
                 record_gap_loss=record_gap_loss,
                 uniform_challenger=self.training
                 and self.model.router.probe_outside_top_four,
+                record_router_gradients=record_router_gradients,
             )
             metrics["controller_forced"] = prediction.route.forced.float().mean()
             metrics["dispatch_export_disagreement"] = (

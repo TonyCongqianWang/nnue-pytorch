@@ -18,7 +18,7 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
-from .moe11_diagnostics import RoutingDiagnostics
+from .moe11_diagnostics import RoutingDiagnostics, router_gradient_metrics
 
 
 def init_distributed(
@@ -213,8 +213,12 @@ class SimpleTrainer:
         for logger in self.loggers:
             logger.log_metrics(metrics, step=step)
 
-    def _training_step(self, batch, *, record_gap_loss=False):
+    def _training_step(
+        self, batch, *, record_gap_loss=False, record_router_gradients=False
+    ):
         options = {"record_gap_loss": True} if record_gap_loss else {}
+        if record_router_gradients:
+            options["record_router_gradients"] = True
         if self._ddp_model is not None:
             return _unwrap_module(self.model).train_step(
                 batch,
@@ -379,9 +383,15 @@ class SimpleTrainer:
             should_log = (batch_idx + 1) % self.log_every_n_steps == 0 or (
                 batch_idx + 1
             ) == self.num_training_batches
+            record_router_gradients = (
+                self.routing_diagnostics is not None
+                and batch_idx + 1 == self.num_training_batches
+                and (self.current_epoch + 1) % self.check_val_every_n_epoch == 0
+            )
             outputs = self._training_step(
                 batch,
                 record_gap_loss=should_log and self.routing_diagnostics is not None,
+                record_router_gradients=record_router_gradients,
             )
             loss = outputs["loss"]
 
@@ -392,6 +402,9 @@ class SimpleTrainer:
             if routing and should_log:
                 self.routing_diagnostics.train_gap_loss += outputs["routing_gap_loss"]
                 router = self.model.model.router
+                gradients = outputs.get("routing_gradients")
+                if gradients is not None:
+                    routing.update(router_gradient_metrics(gradients, self.world_size))
                 routing["router_grad_norm"] = torch.nn.utils.get_total_norm(
                     [p.grad for p in router.parameters() if p.grad is not None]
                 )

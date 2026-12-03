@@ -78,7 +78,7 @@ def test_validation_regret_and_final_summary(tmp_path, monkeypatch, capsys):
     summary = capsys.readouterr().out
     assert "[MOE11 validation traffic] step=20 scope=scheduled n=19" in summary
     assert "[MOE11 validation signal]" in summary
-    assert "[MOE11 gap vs loss] validation (dispatch scores) pairs=19" in summary
+    assert "[MOE11 gap vs loss] validation (raw scores) pairs=19" in summary
     with (tmp_path / "routing-history.csv").open() as f:
         history = list(csv.DictReader(f))
     assert [row["step"] for row in history] == ["10", "20"]

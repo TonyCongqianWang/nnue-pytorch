@@ -25,14 +25,10 @@ class ModelConfig(LayerStacksConfig):
     """Probability of a uniform challenger in Soft2. Soft4 uses ranked candidates."""
     moe11_dispatch: Literal["batch", "persistent"] = "batch"
     """Use the batch solve for dispatch, or use the persistent bias with next-batch updates."""
-    moe11_balance_source: Literal["ema", "batch"] = "ema"
-    """Use EMA recovery or rank and linearly recover from unsmoothed batch traffic."""
     moe11_bias_decay: float = 1.0
     """Multiplier on persistent bias before a training solve."""
     moe11_bias_update_rate: float = 0.1
     """Weight of the batch solution when updating persistent bias."""
-    moe11_soft_bias: Literal["dispatch", "persistent"] = "dispatch"
-    """Score training candidates with the dispatch bias or the pre-solve bias."""
     moe11_score_range: float = 0.0
     """Maximum per-position logit span. Zero disables the cap."""
     moe11_bias_span: float = 0.0

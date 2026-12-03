@@ -20,9 +20,8 @@ def ddp_worker(rank, store, checkpoint):
             model = make_nnue(
                 moe11_candidates=4,
                 moe11_exploration=0.0,
-                moe11_balance_source="batch",
                 moe11_bias_decay=0.998,
-                moe11_soft_bias="persistent",
+                moe11_alpha=3.6,
             )
             optimizer, schedulers = model.configure_optimizers()
             if router_only:
@@ -56,8 +55,15 @@ def ddp_worker(rank, store, checkpoint):
             trainer.model.train()
             batch = make_batch(23, 100 * rank + seed)
             trainer.optimizer.zero_grad(set_to_none=True)
-            outputs = trainer._training_step(batch)
+            outputs = trainer._training_step(batch, record_router_gradients=True)
             outputs["loss"].backward()
+            gradients = outputs["routing_gradients"]
+            dist.all_reduce(gradients)
+            gradients /= 2
+            actual = torch.cat(
+                [p.grad.flatten() for p in trainer.model.model.router.parameters()]
+            )
+            torch.testing.assert_close(gradients.sum(0), actual, atol=1e-8, rtol=2e-5)
             trainer.optimizer.step()
             trainer.global_step += 1
             return outputs["loss"].detach()

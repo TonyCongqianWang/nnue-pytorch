@@ -41,7 +41,6 @@ def test_balance_recovers_starved_experts_when_logits_fit_controller_range():
     from model.modules.moe11 import (
         BALANCE_MAX_STRENGTH,
         BALANCE_STRENGTH,
-        TRAFFIC_DECAY,
         limit_score_range,
     )
     from model.modules.moe11_balance import assignment_counts, solve_biases
@@ -58,26 +57,22 @@ def test_balance_recovers_starved_experts_when_logits_fit_controller_range():
     assert torch.equal(bounded.argmax(1), scores.argmax(1))
     assert (bounded.amax(1) - bounded.amin(1)).max().item() <= 2.000001
 
-    def replay(logits, target, strength, max_strength, traffic_gain):
-        ema = torch.zeros(EXPERTS)
-        ema[active] = 1 / len(active)
+    def replay(logits, target, strength, max_strength):
         bias = torch.zeros(EXPERTS)
         for _ in range(12):
             solved, _, _ = solve_biases(
-                logits, bias, target, ema, strength, max_strength, 0.01, 4.0
+                logits, bias, target, strength, max_strength, 4.0
             )
             counts = assignment_counts(logits, solved)
-            ema.lerp_(counts / len(logits), traffic_gain)
             bias.lerp_(solved, 0.1)
         return counts, logits + solved
 
-    old, _ = replay(scores, router.uniform, 0.25, 0.75, 0.01)
+    old, _ = replay(scores, router.uniform, 0.25, 0.75)
     new, dispatch = replay(
         bounded,
         router.rank_target,
         BALANCE_STRENGTH,
         BALANCE_MAX_STRENGTH,
-        1 - TRAFFIC_DECAY,
     )
     assert not old[dead].any()
     assert (new > 0).all()
@@ -117,33 +112,22 @@ def test_soft4_expected_cost_gradient_rewards_a_better_fourth_expert():
     assert cost_gradient is None
 
 
-def test_balance_recovery_squares_the_ema_ratio_before_clipping():
-    from model.modules.moe11_balance import routing_targets
-
-    target = torch.tensor([0.6, 0.4])
-    baseline = torch.tensor([1.0, 0.0])
-    ema = torch.tensor([0.8, 0.2])
-    # The second expert has half its target share and gets 0.85 shrinkage.
-    expected = torch.tensor([0.84, 0.34])
-    actual = routing_targets(baseline, target, ema, 0.4, 1.0, 0.0)
-    torch.testing.assert_close(actual, expected / expected.sum())
-
-
-def test_batch_targets_use_unsmoothed_linear_traffic_and_ignore_ema():
+def test_batch_targets_use_fixed_expert_ids_and_linear_recovery():
+    from model.modules.moe11 import BALANCE_MAX_STRENGTH, BALANCE_STRENGTH
     from model.modules.moe11_balance import routing_targets
 
     baseline = torch.tensor([0.15, 0.85, 0.0])
     rank_target = torch.tensor([0.60, 0.30, 0.10])
-    # Expert 0 is at half its target, expert 1 is above target, and expert 2 is idle.
-    requested = torch.tensor([0.255, 0.75, 0.10])
-    for ema in (torch.tensor([0.9, 0.0, 0.1]), torch.tensor([0.1, 0.2, 0.7])):
-        actual = routing_targets(
-            baseline, rank_target, ema, 0.4, 1.0, 0.01, from_batch=True
-        )
-        torch.testing.assert_close(actual, requested / requested.sum())
+    # This batch ranks expert 1 first. The largest power target still belongs to
+    # expert 0, whose traffic is a quarter of its target. Expert 2 is idle.
+    requested = torch.tensor([0.54375, 0.575, 0.10])
+    actual = routing_targets(
+        baseline, rank_target, BALANCE_STRENGTH, BALANCE_MAX_STRENGTH
+    )
+    torch.testing.assert_close(actual, requested / requested.sum())
 
 
-def test_batch_controller_decays_before_solve_and_scores_with_prior_bias(monkeypatch):
+def test_batch_controller_decays_before_solve_and_scores_candidates_raw(monkeypatch):
     from model.modules import moe11
 
     router = JointRouter(
@@ -152,9 +136,7 @@ def test_batch_controller_decays_before_solve_and_scores_with_prior_bias(monkeyp
         11,
         0xAB005CEF,
         num_candidates=4,
-        balance_source="batch",
         bias_decay=0.998,
-        soft_bias="persistent",
     )
     prior = torch.linspace(0.6, -0.6, EXPERTS)
     router.bias.copy_(prior)
@@ -164,8 +146,8 @@ def test_batch_controller_decays_before_solve_and_scores_with_prior_bias(monkeyp
     solved[7] = 3.0
     solved = moe11.center(solved)
 
-    def solve(scores, bias, target, ema, strength, maximum, span, *, from_batch):
-        assert from_batch and (strength, maximum, span) == (0.4, 1.0, 0.0)
+    def solve(scores, bias, target, strength, maximum, span):
+        assert (strength, maximum, span) == (0.5, 1.0, 0.0)
         assert not scores.requires_grad
         torch.testing.assert_close(bias, starting_bias)
         return solved, target, target
@@ -177,7 +159,7 @@ def test_batch_controller_decays_before_solve_and_scores_with_prior_bias(monkeyp
     ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
     assert route.disagreement.all() and (route.primary == 7).all()
     torch.testing.assert_close(ids, (logits + solved).argsort(descending=True)[:, :4])
-    torch.testing.assert_close(route.scores, (logits + starting_bias).gather(1, ids))
+    torch.testing.assert_close(route.scores, logits.gather(1, ids))
     assert route.scores.requires_grad
     torch.testing.assert_close(
         router.bias, moe11.center(starting_bias.lerp(solved, 0.1))
@@ -188,7 +170,7 @@ def test_batch_controller_decays_before_solve_and_scores_with_prior_bias(monkeyp
     validation = router.candidates(context, training=False)
     ids = torch.cat((validation.primary[:, None], validation.challengers), dim=1)
     torch.testing.assert_close(validation.primary, router.inference_ids(context))
-    torch.testing.assert_close(validation.scores, (logits + router.bias).gather(1, ids))
+    torch.testing.assert_close(validation.scores, logits.gather(1, ids))
 
 
 def test_soft2_with_z_loss_learns_to_overcome_a_bias_gap_above_two():
@@ -228,7 +210,7 @@ def test_uncapped_bias_recovers_large_score_offsets_without_drift():
     # Repeated rows stress ties and a global expert offset larger than the former cap.
     logits = torch.randn(1024, EXPERTS, generator=generator).repeat_interleave(4, dim=0)
     logits += torch.linspace(-12, 12, EXPERTS)
-    args = (router.rank_target, router.traffic_ema, 0.30, 0.95, 0.01)
+    args = (router.rank_target, 0.30, 0.95)
     clipped = solve_biases(logits, router.bias, *args, 4.0)[0]
     assert (clipped.max() - clipped.min()).item() <= 4.000001
     for _ in range(30):
@@ -628,11 +610,11 @@ def test_candidates_use_batch_solve_snapshot_and_eval_uses_persistent_bias(
 
     monkeypatch.setattr(router, "batch_bias", solve)
     train = router.candidates(ids, True)
-    (scores, order) = (logits + bias).sort(dim=1, descending=True, stable=True)
+    order = (logits + bias).argsort(dim=1, descending=True, stable=True)
     assert len(solves) == 1
     assert torch.equal(train.primary, order[:, 0])
     assert torch.equal(train.challengers, order[:, 1:candidates])
-    torch.testing.assert_close(train.scores, scores[:, :candidates])
+    torch.testing.assert_close(train.scores, logits.gather(1, order[:, :candidates]))
     assert train.scores.requires_grad
     torch.testing.assert_close(router.bias, bias * 0.1)
     state = copy.deepcopy(router.state_dict())
@@ -660,7 +642,7 @@ def test_persistent_dispatch_applies_solve_to_next_batch(monkeypatch):
     assert torch.equal(
         torch.cat((route.primary[:, None], route.challengers), dim=1), expected
     )
-    torch.testing.assert_close(route.scores, (logits + start_bias).gather(1, expected))
+    torch.testing.assert_close(route.scores, logits.gather(1, expected))
     assert not route.disagreement.any()
     torch.testing.assert_close(router.last_dispatch_bias, start_bias)
     torch.testing.assert_close(router.bias, solved * 0.1)

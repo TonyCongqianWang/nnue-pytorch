@@ -6,6 +6,7 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from .moe11_balance import gather_and_solve
 
@@ -17,7 +18,7 @@ CONTEXTS = MATERIAL_STATES**2 * KING_STATES * WING_STATES
 SCHEMA_HASH = 0x4D4F453B
 LOADER_KEY = "moe11"
 BALANCE_POWER = 0.55
-BALANCE_STRENGTH = 0.40
+BALANCE_STRENGTH = 0.50
 BALANCE_MAX_STRENGTH = 1.0
 TRAFFIC_DECAY = 0.90
 
@@ -94,10 +95,8 @@ class JointRouter(nn.Module):
         bias_span: float = 0.0,
         z_loss_weight: float = 1e-4,
         num_candidates: int = 2,
-        balance_source: str = "ema",
         bias_decay: float = 1.0,
         bias_update_rate: float = 0.1,
-        soft_bias: str = "dispatch",
     ):
         super().__init__()
         self.exploration = exploration
@@ -108,10 +107,8 @@ class JointRouter(nn.Module):
         self.z_loss_weight = z_loss_weight
         self.num_candidates = num_candidates
         self.probe_outside_top_four = False
-        self.balance_source = balance_source
         self.bias_decay = bias_decay
         self.bias_update_rate = bias_update_rate
-        self.soft_bias = soft_bias
         self.seed = seed
         self.feature_hash = feature_hash
         self.probe_step = 0
@@ -172,10 +169,9 @@ class JointRouter(nn.Module):
             self.probe_outside_top_four = False
         if not hasattr(self, "bias_update_rate"):
             self.bias_update_rate = 0.1
-        if not hasattr(self, "balance_source"):
-            self.balance_source = "ema"
+        if not hasattr(self, "bias_decay"):
             self.bias_decay = 1.0
-            self.soft_bias = "dispatch"
+        if not hasattr(self, "last_starting_bias"):
             self._init_bias_diagnostics()
 
     def get_extra_state(self):
@@ -188,10 +184,8 @@ class JointRouter(nn.Module):
             "bias_span": self.bias_span,
             "z_loss_weight": self.z_loss_weight,
             "num_candidates": self.num_candidates,
-            "balance_source": self.balance_source,
             "bias_decay": self.bias_decay,
             "bias_update_rate": self.bias_update_rate,
-            "soft_bias": self.soft_bias,
         }
 
     def set_extra_state(self, state):
@@ -203,10 +197,8 @@ class JointRouter(nn.Module):
         self.bias_span = state.get("bias_span", 4.0)
         self.z_loss_weight = state.get("z_loss_weight", 0.0)
         self.num_candidates = state.get("num_candidates", 2)
-        self.balance_source = state.get("balance_source", "ema")
         self.bias_decay = state.get("bias_decay", 1.0)
         self.bias_update_rate = state.get("bias_update_rate", 0.1)
-        self.soft_bias = state.get("soft_bias", "dispatch")
 
     def _load_from_state_dict(self, *args, **kwargs):
         super()._load_from_state_dict(*args, **kwargs)
@@ -214,7 +206,9 @@ class JointRouter(nn.Module):
             self.bias.copy_(center(self.bias))
             self.last_dispatch_bias.copy_(center(self.last_dispatch_bias))
 
-    def raw_logits(self, context_id: Tensor) -> Tensor:
+    def raw_logits(
+        self, context_id: Tensor, field_weights: tuple[Tensor, ...] | None = None
+    ) -> Tensor:
         material, geometry = (
             context_id // (KING_STATES * WING_STATES),
             context_id % (KING_STATES * WING_STATES),
@@ -222,9 +216,11 @@ class JointRouter(nn.Module):
         own = self.material[material // MATERIAL_STATES].unbind(-1)
         enemy = self.material[material % MATERIAL_STATES].unbind(-1)
         inputs = (*own, *enemy, geometry // KING_STATES, geometry % KING_STATES)
-        hidden = self.fields[0](inputs[0]).float()
-        for field, ids in zip(self.fields[1:], inputs[1:]):
-            hidden = hidden + field(ids).float()
+        if field_weights is None:
+            field_weights = tuple(field.weight for field in self.fields)
+        hidden = F.embedding(inputs[0], field_weights[0]).float()
+        for weight, ids in zip(field_weights[1:], inputs[1:]):
+            hidden = hidden + F.embedding(ids, weight).float()
         linear, interaction = hidden.chunk(2, dim=-1)
         return linear + interaction.relu()
 
@@ -251,11 +247,9 @@ class JointRouter(nn.Module):
             logits,
             persistent,
             self.rank_target,
-            self.traffic_ema,
             BALANCE_STRENGTH,
             BALANCE_MAX_STRENGTH,
             self.bias_span,
-            from_batch=self.balance_source == "batch",
         )
         if record:
             self.last_baseline_traffic.copy_(baseline)
@@ -347,15 +341,8 @@ class JointRouter(nn.Module):
     def candidates(self, context_id: Tensor, training: bool) -> RouteCandidates:
         raw = self.raw_logits(context_id)
         logits = self.dispatch_logits(raw)
-        # Selection updates the persistent buffer after collecting training traffic.
-        soft_bias = (
-            self.starting_bias()
-            if training and self.soft_bias == "persistent"
-            else None
-        )
-        ids, dispatch, forced, disagreement = self.select(logits.detach(), training)
-        score_bias = dispatch if soft_bias is None else soft_bias
-        selected_scores = logits.gather(1, ids) + score_bias[ids]
+        ids, _, forced, disagreement = self.select(logits.detach(), training)
+        selected_scores = raw.gather(1, ids)
         detached = raw.detach()
         span = (detached.amax(dim=-1) - detached.amin(dim=-1)).mean()
         return RouteCandidates(

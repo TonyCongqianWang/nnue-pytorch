@@ -58,20 +58,9 @@ def assignment_counts(scores, biases):
     )
 
 
-def routing_targets(
-    initial, rank_target, ema, strength, max_strength, smoothing, *, from_batch=False
-):
-    """Rank experts and shrink batch traffic toward the corresponding power targets."""
-    ranking_traffic = initial if from_batch else ema
-    order = ranking_traffic.argsort(descending=True, stable=True)
-    power_target = torch.empty_like(rank_target)
-    power_target[order] = rank_target
-    if from_batch:
-        ratio = initial / power_target
-    else:
-        smoothed = (1 - smoothing) * ema + smoothing / len(ema)
-        ratio = (smoothed / power_target).square()
-    recovery = (1 - ratio).clamp(0, 1)
+def routing_targets(initial, power_target, strength, max_strength):
+    """Shrink current batch traffic toward power targets indexed by expert ID."""
+    recovery = (1 - initial / power_target).clamp(0, 1)
     shrinkage = strength + (max_strength - strength) * recovery
     requested = initial + shrinkage * (power_target - initial)
     normalization = requested.sum()
@@ -81,27 +70,15 @@ def routing_targets(
 def solve_biases(
     scores,
     initial_biases,
-    rank_target,
-    ema,
+    power_target,
     strength,
     max_strength,
-    smoothing,
     max_range,
-    *,
-    from_batch=False,
 ):
     """Four quantile sweeps with the requested targets held fixed during the solve."""
     before = assignment_counts(scores, initial_biases)
     initial = before / len(scores)
-    target = routing_targets(
-        initial,
-        rank_target,
-        ema,
-        strength,
-        max_strength,
-        smoothing,
-        from_batch=from_batch,
-    )
+    target = routing_targets(initial, power_target, strength, max_strength)
     biases = initial_biases
     for _ in range(ITERATIONS):
         top = (scores + biases).topk(2, dim=1).values
@@ -123,13 +100,10 @@ _compiled_solve = torch.compile(solve_biases, fullgraph=True)
 def gather_and_solve(
     scores,
     biases,
-    rank_target,
-    ema,
+    power_target,
     strength,
     max_strength,
     max_range,
-    *,
-    from_batch=False,
 ):
     """Equal local batches, as provided by the training pipeline; no host copies."""
     scores = scores.detach().float().contiguous()
@@ -151,13 +125,10 @@ def gather_and_solve(
         result = solver(
             global_scores,
             biases,
-            rank_target,
-            ema,
+            power_target,
             strength,
             max_strength,
-            0.01,
             max_range,
-            from_batch=from_batch,
         )
     else:
         result = scores.new_empty((3, experts))

@@ -96,6 +96,7 @@ class JointRouter(nn.Module):
         num_candidates: int = 2,
         balance_source: str = "ema",
         bias_decay: float = 1.0,
+        bias_update_rate: float = 0.1,
         soft_bias: str = "dispatch",
     ):
         super().__init__()
@@ -109,7 +110,7 @@ class JointRouter(nn.Module):
         self.probe_outside_top_four = False
         self.balance_source = balance_source
         self.bias_decay = bias_decay
-        self.bias_update_rate = 0.1
+        self.bias_update_rate = bias_update_rate
         self.soft_bias = soft_bias
         self.seed = seed
         self.feature_hash = feature_hash

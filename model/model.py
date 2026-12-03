@@ -61,6 +61,7 @@ class NNUEModel(nn.Module):
                 num_candidates=config.moe11_candidates,
                 balance_source=config.moe11_balance_source,
                 bias_decay=config.moe11_bias_decay,
+                bias_update_rate=config.moe11_bias_update_rate,
                 soft_bias=config.moe11_soft_bias,
             )
             if config.moe11

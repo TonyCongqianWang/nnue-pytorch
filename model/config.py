@@ -29,6 +29,8 @@ class ModelConfig(LayerStacksConfig):
     """Use EMA recovery or rank and linearly recover from unsmoothed batch traffic."""
     moe11_bias_decay: float = 1.0
     """Multiplier on persistent bias before a training solve."""
+    moe11_bias_update_rate: float = 0.1
+    """Weight of the batch solution when updating persistent bias."""
     moe11_soft_bias: Literal["dispatch", "persistent"] = "dispatch"
     """Score training candidates with the dispatch bias or the pre-solve bias."""
     moe11_score_range: float = 0.0
@@ -55,6 +57,8 @@ class ModelConfig(LayerStacksConfig):
             raise ValueError("MOE11 dispatch policy must be batch or persistent")
         if not 0.0 <= self.moe11_bias_decay <= 1.0:
             raise ValueError("MOE11 bias decay must be between zero and one")
+        if not 0.0 <= self.moe11_bias_update_rate <= 1.0:
+            raise ValueError("MOE11 bias update rate must be between zero and one")
         if self.ls_remap_data or self.ls_remap_table:
             raise ValueError(
                 "MOE11 requires all 64 experts; clear layer-stack remapping"

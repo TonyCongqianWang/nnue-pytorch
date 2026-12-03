@@ -710,8 +710,8 @@ def test_router_only_uniform_probe_excludes_ranked_four_and_replays():
 
 
 def test_persistent_bias_update_rate_is_applied_and_restored(monkeypatch):
-    router = JointRouter(0.0, True, 10, 0xAB005CEF, bias_decay=0.98)
-    router.bias_update_rate = 0.05
+    nnue = make_nnue(moe11_bias_decay=0.98, moe11_bias_update_rate=0.05)
+    router = nnue.model.router
     with torch.no_grad():
         router.bias.copy_(torch.linspace(-1, 1, EXPERTS))
     starting = router.starting_bias()
@@ -720,7 +720,7 @@ def test_persistent_bias_update_rate_is_applied_and_restored(monkeypatch):
     router.select(torch.zeros(8, EXPERTS), training=True)
     torch.testing.assert_close(router.bias, starting.lerp(solved, 0.05))
 
-    resumed = JointRouter(0.0, True, 10, 0xAB005CEF)
+    resumed = make_nnue().model.router
     resumed.load_state_dict(router.state_dict())
     assert resumed.bias_decay == 0.98
     assert resumed.bias_update_rate == 0.05

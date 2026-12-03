@@ -6,7 +6,7 @@ from torch import nn
 from ..quantize import QuantizationManager
 from .config import LayerStacksConfig
 from .stack_table import table_from_str
-from .stacked_linear import FactorizedStackedLinear, StackedLinear
+from .stacked_linear import FactorizedStackedLinear, PackedStackRows, StackedLinear
 
 # Number of states of each layer-stack key (see LayerStacksConfig.ls_keys)
 STACK_KEY_STATES = {"piececount": 8, "queen": 4, "pawnhalf": 3, "manyoffi": 2}
@@ -55,6 +55,11 @@ class LayerStacks(nn.Module):
         self.residual_width = config.residual_width
         if self.residual_width not in (0, 16, 32):
             raise ValueError("residual_width must be 0, 16, or 32")
+        if self.residual_width and config.residual_depth < 2:
+            raise ValueError("residual_depth must be at least 2")
+        if config.residual_grouped_mm and not self.residual_width:
+            raise ValueError("residual_grouped_mm requires residual_width")
+        self.residual_grouped_mm = config.residual_grouped_mm
         self.L2 = self.residual_width or config.L2
         self.L3 = self.residual_width or config.L3
         self.quantization = quantization
@@ -90,7 +95,7 @@ class LayerStacks(nn.Module):
                     "ls_l2",
                     dual_bias=True,
                 )
-                for _ in range(2)
+                for _ in range(config.residual_depth - 2)
             )
 
         self.output = StackedLinear(
@@ -122,6 +127,8 @@ class LayerStacks(nn.Module):
         if not hasattr(self, "residual_width"):
             self.residual_width = 0
             self.extra_hidden = nn.ModuleList()
+        if not hasattr(self, "residual_grouped_mm"):
+            self.residual_grouped_mm = False
 
     def projections(self) -> tuple[StackedLinear, ...]:
         return self.l1, self.l2, *self.extra_hidden, self.output
@@ -190,14 +197,19 @@ class LayerStacks(nn.Module):
     def forward_residual(
         self, x, ls_indices, fake_quantize_acts, fake_quantize_weights
     ):
+        routing = None
+        if self.residual_grouped_mm and x.shape[0]:
+            routing = PackedStackRows.from_indices(ls_indices, self.count)
+            x = routing.pack_sorted(x.index_select(0, routing.permutation))
+            ls_indices = routing.sorted_indices
+
         acts = []
-        state, bias = self.l1(x, ls_indices, fake_quantize_weights)
-        hidden = (self.l2, *self.extra_hidden)
-        for i in range(len(hidden) + 1):
-            if i:
-                branch, bias = hidden[i - 1](
-                    acts[-1], ls_indices, fake_quantize_weights
-                )
+        state = None
+        for layer in self.projections()[:-1]:
+            branch, bias = layer(x, ls_indices, fake_quantize_weights, routing)
+            if state is None:
+                state = branch
+            else:
                 state = (state + branch) * 0.5
                 if fake_quantize_acts:
                     state = self.quantization.fake_quantize_residual(state)
@@ -209,12 +221,15 @@ class LayerStacks(nn.Module):
                 square = self.quantization.fake_quantize_ls_act(square)
                 linear = self.quantization.fake_quantize_ls_act(linear)
             square = square * self.quantization.sqr_crelu_correction_factor
-            acts.append(
-                self.quantization.clip_ls_act(torch.cat((square, linear), dim=1))
-            )
+            x = self.quantization.clip_ls_act(torch.cat((square, linear), dim=1))
+            acts.append(x)
 
-        score = self.output(torch.cat(acts, dim=1), ls_indices, fake_quantize_weights)
+        score = self.output(
+            torch.cat(acts, dim=1), ls_indices, fake_quantize_weights, routing
+        )
         score = score + state[:, -2:-1] - state[:, -1:]
+        if routing is not None:
+            score = routing.restore(score)
         return (
             self.quantization.fake_quantize_output(score)
             if fake_quantize_acts

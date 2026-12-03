@@ -1,3 +1,5 @@
+from typing import NamedTuple
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -14,6 +16,57 @@ except (ImportError, OSError, RuntimeError):
 
     def grouped_l1_preferred(count) -> bool:
         return False
+
+
+class PackedStackRows(NamedTuple):
+    permutation: torch.Tensor
+    sorted_indices: torch.Tensor
+    positions: torch.Tensor
+    tile_stacks: torch.Tensor
+    tile_size: int
+
+    @staticmethod
+    def from_indices(indices: torch.Tensor, count: int) -> "PackedStackRows":
+        indices = indices.reshape(-1).long()
+        permutation = indices.argsort()
+        sorted_indices = indices[permutation]
+        counts = torch.zeros(count, dtype=torch.int32, device=indices.device)
+        counts = counts.scatter_add(
+            0, indices, torch.ones_like(indices, dtype=torch.int32)
+        )
+        batch_size = len(indices)
+        tile_size = min(128, batch_size)
+        tile_counts = (counts + tile_size - 1) // tile_size
+        tile_offsets = tile_counts.cumsum(0, dtype=torch.int32)
+        padding = tile_counts * tile_size - counts
+        padding_before = padding.cumsum(0, dtype=torch.int32) - padding
+        positions = (
+            torch.arange(batch_size, device=indices.device)
+            + padding_before[sorted_indices]
+        )
+
+        # Each occupied stack can introduce at most one partially filled tile.
+        # This shape bound avoids reading router results back to the host.
+        num_tiles = (
+            (batch_size + tile_size - 1) // tile_size + min(count, batch_size) - 1
+        )
+        tiles = torch.arange(num_tiles, dtype=torch.int32, device=indices.device)
+        tile_stacks = torch.searchsorted(tile_offsets, tiles, right=True).clamp_max(
+            count - 1
+        )
+        return PackedStackRows(
+            permutation, sorted_indices, positions, tile_stacks, tile_size
+        )
+
+    def pack_sorted(self, values: torch.Tensor) -> torch.Tensor:
+        capacity = self.tile_stacks.numel() * self.tile_size
+        return values.new_zeros((capacity, values.shape[1])).index_copy(
+            0, self.positions, values
+        )
+
+    def restore(self, values: torch.Tensor) -> torch.Tensor:
+        selected = values.index_select(0, self.positions)
+        return torch.empty_like(selected).index_copy(0, self.permutation, selected)
 
 
 class StackedLinear(nn.Module):
@@ -146,7 +199,8 @@ class StackedLinear(nn.Module):
         x: torch.Tensor,
         ls_indices: torch.Tensor,
         fake_quantize_weights: bool = False,
-    ) -> torch.Tensor:
+        routing: PackedStackRows | None = None,
+    ):
         weight, bias = self.effective_parameters()
         if fake_quantize_weights:
             if self.quantization is None or self.layer_key is None:
@@ -165,16 +219,25 @@ class StackedLinear(nn.Module):
                 bias = self.quantization.fake_quantize_weights(bias, key)
 
         linear_bias = bias if self.linear.bias is not None else None
-        kernel_bias = self._zero_bias if linear_bias is None else linear_bias
-        if grouped_l1_preferred(self.count) and grouped_l1_applicable(
-            x, weight, kernel_bias, self.count
-        ):
-            y = grouped_l1(x, weight, kernel_bias, ls_indices, self.count)
+        if routing is not None:
+            weights = weight.reshape(self.count, self.out_features, self.in_features)
+            tile_weights = weights.index_select(0, routing.tile_stacks)
+            tile_inputs = x.reshape(-1, routing.tile_size, self.in_features)
+            y = torch.bmm(tile_inputs, tile_weights.transpose(1, 2)).reshape(
+                -1, self.out_features
+            )
         else:
-            y = self.select_output(F.linear(x, weight, linear_bias), ls_indices)
+            kernel_bias = self._zero_bias if linear_bias is None else linear_bias
+            if grouped_l1_preferred(self.count) and grouped_l1_applicable(
+                x, weight, kernel_bias, ls_indices, self.count
+            ):
+                y = grouped_l1(x, weight, kernel_bias, ls_indices, self.count)
+            else:
+                y = self.select_output(F.linear(x, weight, linear_bias), ls_indices)
 
         if self.activation_bias is not None:
-            return y, bias.view(self.count, self.bias_width)[ls_indices.flatten()]
+            bias = bias.view(self.count, self.bias_width)[ls_indices.flatten()]
+            return y, routing.pack_sorted(bias) if routing is not None else bias
         return y
 
     def effective_parameters(self) -> tuple[torch.Tensor, torch.Tensor | None]:

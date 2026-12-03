@@ -14,7 +14,11 @@ class LayerStacksConfig:
     L3: Annotated[int, tyro.conf.arg(name="l3")] = 32
     """Size of third hidden layer."""
     residual_width: int = 0
-    """Four hidden projections with dual activation biases, at width 16 or 32. Zero selects the original architecture."""
+    """Width of the residual projections (16 or 32). Zero selects the original architecture."""
+    residual_depth: int = 4
+    """Number of hidden projections when residual stacks are enabled."""
+    residual_grouped_mm: bool = False
+    """Pack residual stacks once per batch and use tiled batched matrix multiplies."""
     ls_factors: Annotated[str, tyro.conf.arg(name="ls-factors")] = (
         "piececount+queen:pawnhalf:manyoffi"
     )

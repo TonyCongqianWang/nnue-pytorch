@@ -7,7 +7,14 @@ from torch import nn
 from .config import ModelConfig
 from .modules import ComposedFeatureTransformer, LayerStacks, get_feature_cls
 from .modules.layer_stacks import stack_count, stack_keys
-from .modules.moe11 import EXPERTS, LOADER_KEY, JointRouter, RouteCandidates, center
+from .modules.moe11 import (
+    CONTEXTS,
+    EXPERTS,
+    LOADER_KEY,
+    JointRouter,
+    RouteCandidates,
+    center,
+)
 from .quantize import QuantizationManager
 
 
@@ -67,6 +74,12 @@ class NNUEModel(nn.Module):
         )
         self.probe_chunk = config.moe11_probe_chunk
         self.register_buffer("route_lut", None, persistent=False)
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        lut = getattr(self, "route_lut", None)
+        if lut is not None and lut.numel() != CONTEXTS:
+            raise ValueError("Unsupported MOE11 routing LUT size in pickled model")
 
     @torch.no_grad()
     def clip_weights(self, include_input):

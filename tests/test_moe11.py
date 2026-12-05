@@ -174,11 +174,13 @@ def test_batch_controller_decays_before_solve_and_scores_candidates_raw(monkeypa
 
 
 def test_soft2_with_z_loss_learns_to_overcome_a_bias_gap_above_two():
+    torch.manual_seed(11)
     router = JointRouter(0.0, False, 11, 0xAB005CEF)
     context = torch.zeros(1, dtype=torch.long)
     with torch.no_grad():
-        for parameter in router.parameters():
-            parameter.zero_()
+        # Start with zero logits while keeping a gradient through the projection.
+        for field in router.fields:
+            field.weight.zero_()
         router.bias.fill_(-4.0)
         router.bias[:2] = torch.tensor([1.4, -1.4])
     assert not router.score_range and not router.bias_span
@@ -187,7 +189,7 @@ def test_soft2_with_z_loss_learns_to_overcome_a_bias_gap_above_two():
     # This advantage is on the scale of the measured validation pair regret.
     costs = torch.full((EXPERTS, 1), 0.005)
     costs[1] = 0.0044
-    for _ in range(400):
+    for _ in range(1200):
         pair = router.candidates(context, training=False)
         loss, _ = soft_route_loss(
             pair.scores,

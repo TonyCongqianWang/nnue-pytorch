@@ -9,11 +9,11 @@
 namespace Moe11 {
 
 constexpr int           MaterialStates = 240;
-constexpr int           KingStates     = 8;
+constexpr int           KingStates     = 12;
 constexpr int           WingStates     = 5;
 constexpr int           ContextCount   = MaterialStates * MaterialStates * WingStates * KingStates;
 constexpr int           ExpertCount    = 64;
-constexpr std::uint32_t SchemaHash     = 0x4D4F453Bu;
+constexpr std::uint32_t SchemaHash     = 0x4D4F453Cu;
 
 constexpr int relative_pawns(int pieces, int pawns) {
     const int officers = pieces - pawns;
@@ -71,8 +71,12 @@ inline int context(Side own, Side enemy, int ownKing, int enemyKing, bool blackT
     // Orient each king from its own perspective. Files stay in board coordinates.
     ownKing ^= 56 * blackToMove;
     enemyKing ^= 56 * !blackToMove;
-    const bool opposite = (ownKing % 8 < 4) != (enemyKing % 8 < 4);
-    const int  king     = 4 * (ownKing / 8 >= 2) + 2 * (ownKing / 8 > enemyKing / 8) + opposite;
+    const int  ownRank      = ownKing / 8;
+    const int  enemyRank    = enemyKing / 8;
+    const bool bothAdvanced = ownRank >= 2 && enemyRank >= 2;
+    const int  relation     = (ownRank > enemyRank) + 2 * (ownRank < enemyRank);
+    const bool opposite     = (ownKing % 8 < 4) != (enemyKing % 8 < 4);
+    const int  king         = 6 * bothAdvanced + 2 * relation + opposite;
     return ((own.material * MaterialStates + enemy.material) * WingStates + wing) * KingStates
          + king;
 }

@@ -20,10 +20,13 @@ and readout plus FC0 skip. It uses master's global FC0 factorizer, layer widths
 semantics. Cartesian group factors and remapping are disabled. The loader
 returns one side-to-move-relative context ID in the existing dispatch input.
 The ID packs two 240-state material tuples, one five-state pawn-wing field, and
-one eight-state king field. The material tuples use capped non-king counts,
-relative pawn bands and six heavy-material categories. The FP32 router combines
-learned field embeddings into a linear term and a ReLU interaction for each
-expert. Its parameters use the base AdamW learning rate with zero weight decay.
+one twelve-state king field. The material tuples use capped non-king counts,
+relative pawn bands and six heavy-material categories. The king state crosses
+relative rank order (equal, own ahead, opponent ahead), same or opposite board
+halves, and whether both kings have reached their relative third rank. The
+router sums three 512-dimensional embeddings for own material, opponent material
+and joint pawn-wing and king geometry. GELU and a linear projection produce the
+64 logits. Its parameters use the base AdamW learning rate with zero weight decay.
 
 The feature transformer runs once. The primary and each challenger execute
 their own complete stack with the same QAT flags and prepared weight values.
@@ -66,7 +69,7 @@ losses from the training batch.
 
 Four detached quantile sweeps solve one bias per training batch, using rank-zero
 gather and broadcast for DDP. The power target for expert ID `i` is
-proportional to `(i + 1)^-0.55`. The current batch share `a` is measured
+proportional to `(i + 1)^-0.65`. The current batch share `a` is measured
 under the decayed persistent bias. The fraction of the gap toward target
 `q` is `0.50 + 0.50 * clamp(1 - a / q, 0, 1)`.
 The default batch dispatch uses the solved bias to select the hard primary and
@@ -98,8 +101,8 @@ first validation batch is also evaluated under a read-only batch solve and
 the frozen bias. This logs the dispatch gap and churn on the same positions.
 Model selection uses hard-primary task loss.
 
-Export regenerates all 2,304,000 top-1 IDs from the current router and frozen
-bias. Serialization writes the routing schema hash `0x4D4F453B` and one byte
+Export regenerates all 3,456,000 top-1 IDs from the current router and frozen
+bias. Serialization writes the routing schema hash `0x4D4F453C` and one byte
 per context, followed by the master FT and 64 dense payloads in expert order.
 The global factorizer is coalesced into every expert. Stockfish looks up one
 ID and propagates one complete stack. The usual version still encodes the
@@ -110,8 +113,8 @@ Nettest's `threats.yaml` opts into the same logical CUDA device mapping and
 `high` matmul policy for training, conversion, FT optimization and checkpoint
 crosscheck. LUT export runs on logical `cuda:0` under that policy. The crosscheck
 compares every serialized expert ID against the frozen checkpoint router and
-fails on any difference. Router scoring itself uses elementwise FP32. Local
-end-to-end CPU export and crosscheck matched all 2,304,000 entries.
+fails on any difference. The FP32 router projection follows the shared runtime
+matmul policy.
 
 MOE11 export logs a histogram for each FT segment and one histogram per
 dense weight or bias tensor aggregated over all experts. Each histogram

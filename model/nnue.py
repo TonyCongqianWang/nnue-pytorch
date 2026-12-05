@@ -574,10 +574,8 @@ class NNUE(nn.Module):
         mc = self.config.model_config
         # Detached leaves keep the replay outside DDP and leave real gradients
         # untouched. Expert outputs, targets and selected IDs are reused.
-        fields = tuple(
-            field.weight.detach().requires_grad_() for field in router.fields
-        )
-        raw = router.raw_logits(contexts, fields)
+        parameters = tuple(p.detach().requires_grad_() for p in router.parameters())
+        raw = router.raw_logits(contexts, parameters)
         ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
         routing, _ = soft_route_loss(
             raw.gather(1, ids),
@@ -587,9 +585,11 @@ class NNUE(nn.Module):
             mc.moe11_temperature,
         )
         route_grads = torch.autograd.grad(
-            mc.moe11_alpha * routing, fields, retain_graph=True
+            mc.moe11_alpha * routing, parameters, retain_graph=True
         )
-        z_grads = torch.autograd.grad(router.z_loss_weight * router_z_loss(raw), fields)
+        z_grads = torch.autograd.grad(
+            router.z_loss_weight * router_z_loss(raw), parameters
+        )
         return torch.stack(
             [
                 torch.cat([g.flatten() for g in gradients])

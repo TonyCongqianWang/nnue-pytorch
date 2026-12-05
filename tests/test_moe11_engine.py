@@ -11,7 +11,13 @@ import data_loader
 from model.config import ModelConfig
 from model.model import NNUEModel
 from model.modules.features import DEFAULT_FEATURES
-from model.modules.moe11 import MATERIAL, relative_pawns
+from model.modules.moe11 import (
+    KING_STATES,
+    MATERIAL,
+    MATERIAL_STATES,
+    WING_STATES,
+    relative_pawns,
+)
 from model.utils.serialize import MATCHED_CONTROL_KEYS, NNUEReader, NNUEWriter
 
 FIXTURES = [
@@ -81,16 +87,31 @@ def reference_context(board):
         opp_rank = 7 - opp_rank
     else:
         stm_rank = 7 - stm_rank
-    king = (
-        4 * (stm_rank >= 2)
-        + 2 * (stm_rank > opp_rank)
-        + ((stm_king % 8 < 4) != (opp_king % 8 < 4))
-    )
-    return ((own * 240 + enemy) * 5 + wing) * 8 + king
+    relation = 0 if stm_rank == opp_rank else 1 if stm_rank > opp_rank else 2
+    opposite = (stm_king % 8 < 4) != (opp_king % 8 < 4)
+    king = 6 * (min(stm_rank, opp_rank) >= 2) + 2 * relation + opposite
+    return ((own * MATERIAL_STATES + enemy) * WING_STATES + wing) * KING_STATES + king
+
+
+def king_fixtures():
+    for relation, ranks in enumerate(((1, 1), (2, 1), (1, 2), (2, 2), (3, 2), (2, 3))):
+        for color in (chess.WHITE, chess.BLACK):
+            for opposite in (False, True):
+                board = chess.Board.empty()
+                board.turn = color
+                white_rank, black_rank = ranks if color == chess.WHITE else ranks[::-1]
+                board.set_piece_at(
+                    chess.square(0, white_rank), chess.Piece(chess.KING, True)
+                )
+                board.set_piece_at(
+                    chess.square(7 if opposite else 2, 7 - black_rank),
+                    chess.Piece(chess.KING, False),
+                )
+                yield board.fen(), 2 * relation + opposite
 
 
 def corpus():
-    cases = FIXTURES.copy()
+    cases = [*FIXTURES, *((fen, "") for fen, _ in king_fixtures())]
     rng = random.Random(11)
     for _ in range(10):
         board = chess.Board()
@@ -122,6 +143,13 @@ def test_native_context_and_h3_both_perspectives():
             assert set((ids[ids >= 0] // (32 * 768)).tolist()) == {
                 expected_block(board, color)
             }
+
+
+def test_native_king_states_for_both_sides():
+    fens, expected = zip(*king_fixtures())
+    ids = batch_from_fens("K32H3", fens)[-1]
+    assert set(expected) == set(range(12))
+    assert (ids % 12).tolist() == list(expected)
 
 
 @pytest.mark.skipif(

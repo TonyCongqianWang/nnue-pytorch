@@ -17,6 +17,7 @@ import model as M
 from config import TrainingConfig
 from data_loader.config import DataloaderDDPConfig
 from model.modules.layer_stacks import STACK_KEY_STATES, stack_count, stack_keys
+from model.modules.moe11 import BALANCE_POWER
 from model.modules.stack_table import (
     count_stacks,
     fallback_table,
@@ -495,6 +496,7 @@ def main():
                 "device": str(device),
                 "effective_matmul_precision": torch.get_float32_matmul_precision(),
                 "local_batch_size": per_gpu_batch_size,
+                "balance_power": BALANCE_POWER,
                 "router_at_start_or_resume": nnue.model.router.get_extra_state(),
             }
         )

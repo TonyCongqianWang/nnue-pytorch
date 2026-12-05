@@ -12,12 +12,14 @@ from .moe11_balance import gather_and_solve
 
 EXPERTS = 64
 MATERIAL_STATES = 240
-KING_STATES = 8
+KING_STATES = 12
 WING_STATES = 5
-CONTEXTS = MATERIAL_STATES**2 * KING_STATES * WING_STATES
-SCHEMA_HASH = 0x4D4F453B
+GEOMETRY_STATES = KING_STATES * WING_STATES
+CONTEXTS = MATERIAL_STATES**2 * GEOMETRY_STATES
+SCHEMA_HASH = 0x4D4F453C
 LOADER_KEY = "moe11"
-BALANCE_POWER = 0.55
+EMBEDDING_DIM = 512
+BALANCE_POWER = 0.65
 BALANCE_STRENGTH = 0.50
 BALANCE_MAX_STRENGTH = 1.0
 TRAFFIC_DECAY = 0.90
@@ -112,16 +114,13 @@ class JointRouter(nn.Module):
         self.seed = seed
         self.feature_hash = feature_hash
         self.probe_step = 0
-        # Each expert learns a linear score plus a nonlinear interaction of the
-        # same eight context fields. Elementwise FP32 keeps export independent
-        # of GEMM precision and of the number of contexts evaluated at once.
         self.fields = nn.ModuleList(
-            nn.Embedding(size, 2 * EXPERTS)
-            for size in (16, 4, 6, 16, 4, 6, WING_STATES, KING_STATES)
+            nn.Embedding(size, EMBEDDING_DIM)
+            for size in (MATERIAL_STATES, MATERIAL_STATES, GEOMETRY_STATES)
         )
         for field in self.fields:
             nn.init.uniform_(field.weight, -0.125, 0.125)
-        self.register_buffer("material", torch.tensor(MATERIAL), persistent=False)
+        self.projection = nn.Linear(EMBEDDING_DIM, EXPERTS, bias=False)
         self.register_buffer("bias", torch.zeros(EXPERTS))
         self.register_buffer("last_dispatch_bias", torch.zeros(EXPERTS))
         self.register_buffer(
@@ -157,6 +156,8 @@ class JointRouter(nn.Module):
 
     def __setstate__(self, state):
         super().__setstate__(state)
+        if not hasattr(self, "projection"):
+            raise ValueError("Unsupported MOE11 router architecture in pickled model")
         if not hasattr(self, "score_range"):
             self.score_range = 0.0
             self._init_controller_diagnostics()
@@ -207,22 +208,20 @@ class JointRouter(nn.Module):
             self.last_dispatch_bias.copy_(center(self.last_dispatch_bias))
 
     def raw_logits(
-        self, context_id: Tensor, field_weights: tuple[Tensor, ...] | None = None
+        self, context_id: Tensor, weights: tuple[Tensor, ...] | None = None
     ) -> Tensor:
-        material, geometry = (
-            context_id // (KING_STATES * WING_STATES),
-            context_id % (KING_STATES * WING_STATES),
+        pair = context_id // GEOMETRY_STATES
+        if weights is None:
+            weights = tuple(self.parameters())
+        own, enemy, geometry, projection = weights
+        hidden = (
+            F.embedding(pair // MATERIAL_STATES, own).float()
+            + F.embedding(pair % MATERIAL_STATES, enemy).float()
+            + F.embedding(context_id % GEOMETRY_STATES, geometry).float()
         )
-        own = self.material[material // MATERIAL_STATES].unbind(-1)
-        enemy = self.material[material % MATERIAL_STATES].unbind(-1)
-        inputs = (*own, *enemy, geometry // KING_STATES, geometry % KING_STATES)
-        if field_weights is None:
-            field_weights = tuple(field.weight for field in self.fields)
-        hidden = F.embedding(inputs[0], field_weights[0]).float()
-        for weight, ids in zip(field_weights[1:], inputs[1:]):
-            hidden = hidden + F.embedding(ids, weight).float()
-        linear, interaction = hidden.chunk(2, dim=-1)
-        return linear + interaction.relu()
+        # Keep router logits in FP32 even if the evaluator uses autocast.
+        with torch.autocast(device_type=hidden.device.type, enabled=False):
+            return F.linear(F.gelu(hidden), projection.float())
 
     def dispatch_logits(self, logits: Tensor) -> Tensor:
         if not self.score_range:

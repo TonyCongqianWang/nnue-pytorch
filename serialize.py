@@ -3,7 +3,7 @@ import os
 import sys
 import warnings
 from dataclasses import dataclass, field
-from typing import Annotated, Literal
+from typing import Annotated
 
 import torch
 import tyro
@@ -16,6 +16,7 @@ except ImportError as e:
     DataloaderSkipConfig = None
 
 import model as M
+from model.runtime import MatmulPrecision, configure_matmul, resolve_device
 from model.utils.serialize import CountingExporter, NNUEWriter
 
 
@@ -57,8 +58,11 @@ class SerializeConfig:
     """Whether to run FT optimization on the resolved torch device.
     Disable this to force FT optimization to run on the CPU instead."""
 
-    device: int | Literal["cpu", "mps"] = 0
-    """Device to use for ft_optimize acceleration."""
+    device: str = "0"
+    """Device to use for FT optimization. Accepts logical CUDA indices and torch device names."""
+
+    matmul_precision: MatmulPrecision | None = None
+    """Override FP32 matrix multiplication precision during conversion."""
 
     loader_num_workers: int = 4
     """Number of workers to use for data loading during FT optimization."""
@@ -112,6 +116,11 @@ def main():
     serialize_config = args.serialize_config
     nnue_config = args.nnue_config
     feature_name = nnue_config.features
+    device = serialize_config.device
+    if serialize_config.matmul_precision is not None:
+        device = resolve_device(device if serialize_config.use_cupy else "cpu")
+        configure_matmul(device.type, serialize_config.matmul_precision)
+        device = str(device)
 
     comp = serialize_config.compression or serialize_config.ft_compression
     if comp is not None and comp.lower() != "none":
@@ -194,7 +203,7 @@ def main():
             serialize_config.ft_optimize_data,
             serialize_config.ft_optimize_count,
             use_cupy=serialize_config.use_cupy,
-            device=serialize_config.device,
+            device=device,
             loader_num_workers=serialize_config.loader_num_workers,
             loader_config=serialize_config.dataloader_config,
         )

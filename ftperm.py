@@ -150,7 +150,7 @@ class FeaturePermutationConfig:
     model_config: OmitArgPrefixes[ModelConfig] = field(default_factory=ModelConfig)
 
 
-def resolve_device(use_cupy: bool, device: int | Literal["cpu", "mps"]) -> str:
+def resolve_device(use_cupy: bool, device: int | str) -> str:
     if not use_cupy:
         return "cpu"
     d = str(device)
@@ -717,7 +717,7 @@ def ft_optimize(
     actmat_save_path: str | None = None,
     perm_save_path: str | None = None,
     use_cupy: bool = True,
-    device: int | Literal["cpu", "mps"] = 0,
+    device: int | str = 0,
     loader_num_workers: int = 4,
     loader_config: data_loader.DataloaderSkipConfig | None = None,
 ) -> None:

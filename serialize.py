@@ -16,6 +16,8 @@ except ImportError as e:
     DataloaderSkipConfig = None
 
 import model as M
+from model.modules.moe11 import LOADER_KEY
+from model.runtime import MatmulPrecision, configure_matmul, resolve_device
 from model.utils.serialize import CountingExporter, NNUEWriter
 
 
@@ -37,8 +39,9 @@ class SerializeConfig:
     """Deprecated alias for compression."""
 
     histogram: bool = False
-    """Print a histogram and min/max stats of the quantized values of every
-    exported layer."""
+    """Print histograms for each expert (alias for --histogram-mode all)."""
+    histogram_mode: Literal["auto", "none", "aggregate", "all"] = "auto"
+    """Print layer histograms. Auto aggregates MOE11 exports across experts."""
 
     ft_perm: str | None = None
     """Path to a file that defines the permutation to use on the feature transformer."""
@@ -57,8 +60,11 @@ class SerializeConfig:
     """Whether to run FT optimization on the resolved torch device.
     Disable this to force FT optimization to run on the CPU instead."""
 
-    device: int | Literal["cpu", "mps"] = 0
-    """Device to use for ft_optimize acceleration."""
+    device: str = "0"
+    """Device for FT optimization and, with --matmul-precision, learned LUT export."""
+
+    matmul_precision: MatmulPrecision | None = None
+    """Enable matched runtime on --device for learned LUT export and FT optimization."""
 
     loader_num_workers: int = 4
     """Number of workers to use for data loading during FT optimization."""
@@ -112,6 +118,10 @@ def main():
     serialize_config = args.serialize_config
     nnue_config = args.nnue_config
     feature_name = nnue_config.features
+    runtime_device = None
+    if serialize_config.matmul_precision is not None:
+        runtime_device = resolve_device(serialize_config.device)
+        configure_matmul(runtime_device.type, serialize_config.matmul_precision)
 
     comp = serialize_config.compression or serialize_config.ft_compression
     if comp is not None and comp.lower() != "none":
@@ -145,7 +155,7 @@ def main():
                 feature_name,
                 config=nnue_config.model_config,
             )
-            nnue_config.model_config.ls_remap_table = reader.config.ls_remap_table
+            nnue_config.model_config = reader.config
             nnue = M.NNUE(
                 config=nnue_config,
             )
@@ -194,7 +204,9 @@ def main():
             serialize_config.ft_optimize_data,
             serialize_config.ft_optimize_count,
             use_cupy=serialize_config.use_cupy,
-            device=serialize_config.device,
+            device=str(runtime_device)
+            if runtime_device is not None
+            else serialize_config.device,
             loader_num_workers=serialize_config.loader_num_workers,
             loader_config=serialize_config.dataloader_config,
         )
@@ -210,8 +222,27 @@ def main():
             out_dir = os.path.abspath(os.path.dirname(args.target) or os.getcwd())
         os.makedirs(out_dir, exist_ok=True)
 
+        if (
+            runtime_device is not None
+            and getattr(nnue.model, "router", None) is not None
+        ):
+            nnue.model.router.to(runtime_device)
+        histogram_mode = serialize_config.histogram_mode
+        if histogram_mode == "auto":
+            # Report the initial export once in the nettest conversion pipeline.
+            optimizing_export = (
+                args.source.endswith(".nnue") and serialize_config.ft_optimize
+            )
+            histogram_mode = (
+                "aggregate"
+                if nnue.model.ls_keys == LOADER_KEY and not optimizing_export
+                else "none"
+            )
         writer = M.NNUEWriter(
-            nnue.model, model_description, verbose=serialize_config.histogram
+            nnue.model,
+            model_description,
+            verbose=serialize_config.histogram,
+            histogram_mode=histogram_mode,
         )
         buf = writer.buf
 

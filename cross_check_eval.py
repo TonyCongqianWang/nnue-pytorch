@@ -4,7 +4,6 @@ import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from typing import Literal
 
 import chess
 import torch
@@ -13,6 +12,8 @@ from tyro.conf import OmitArgPrefixes
 
 import data_loader
 import model as M
+from model.runtime import MatmulPrecision, configure_matmul, resolve_device
+from model.utils.serialize import verify_moe11_lut
 
 
 @dataclass(frozen=True)
@@ -33,8 +34,11 @@ class CrossCheckConfig:
     checkpoint: str | None = None
     """Optional checkpoint (used instead of nnue for local eval)."""
 
-    device: Literal["cuda", "mps", "cpu"] = "cuda"
+    device: str = "cuda"
     """Device for the NNUE model."""
+
+    matmul_precision: MatmulPrecision | None = None
+    """FP32 matrix multiplication policy used for checkpoint evaluation."""
 
     count: int = 8 * 2**10
     """Number of positions to process."""
@@ -440,6 +444,9 @@ def main():
 
     cross_check_config = args.cross_check_config
     nnue_config = args.nnue_config
+    device = str(resolve_device(cross_check_config.device))
+    if cross_check_config.matmul_precision is not None:
+        configure_matmul(torch.device(device).type, cross_check_config.matmul_precision)
 
     if cross_check_config.random_weights and cross_check_config.net:
         raise ValueError("Cannot specify both --random-weights and --net.")
@@ -458,7 +465,7 @@ def main():
         M.use_checkpoint_stack_table(nnue_config, checkpoint)
         ckpt = M.NNUE(config=nnue_config)
         ckpt.load_state_dict(checkpoint["state_dict"])
-        ckpt.to(cross_check_config.device)
+        ckpt.to(device)
         ckpt.eval()
         # --checkpoint - returns a plain NNUE wrapping a NNUEModel
         ckpt_model = ckpt.model
@@ -471,6 +478,8 @@ def main():
                 config=nnue_config.model_config,
             )
             init_random_weights(init_model)
+            if init_model.router is not None:
+                init_model.router.to(device)
             with tempfile.NamedTemporaryFile(suffix=".nnue", delete=False) as temp_file:
                 net_path = temp_file.name
             temp_net_path = net_path
@@ -486,10 +495,12 @@ def main():
         else:
             raise ValueError("Either --net or --random-weights must be specified.")
 
-        nnue.to(cross_check_config.device)
+        nnue.to(device)
         nnue.eval()
         # --net - returns the NNUEModel directly
         nnue_model = nnue
+        if ckpt_model is not None:
+            verify_moe11_lut(ckpt_model, nnue_model)
 
         # Run smoke test upfront before initializing dataloader
         run_smoke_test(
@@ -497,7 +508,7 @@ def main():
             net_path,
             nnue_model,
             ckpt_model,
-            cross_check_config.device,
+            device,
         )
 
         input_feature_name = nnue_model.input_feature_name
@@ -527,19 +538,11 @@ def main():
                 nnue_model.ls_keys,
             )
             if ckpt_model:
-                ckpt_evals += eval_model_batch(
-                    ckpt_model, b, cross_check_config.device, False
-                )
-                ckpt_quantized_evals += eval_model_batch(
-                    ckpt_model, b, cross_check_config.device, True
-                )
+                ckpt_evals += eval_model_batch(ckpt_model, b, device, False)
+                ckpt_quantized_evals += eval_model_batch(ckpt_model, b, device, True)
 
-            nnue_evals += eval_model_batch(
-                nnue_model, b, cross_check_config.device, False
-            )
-            nnue_quantized_evals += eval_model_batch(
-                nnue_model, b, cross_check_config.device, True
-            )
+            nnue_evals += eval_model_batch(nnue_model, b, device, False)
+            nnue_quantized_evals += eval_model_batch(nnue_model, b, device, True)
             data_loader.destroy_sparse_batch(b)
 
             engine_evals += eval_engine_batch(

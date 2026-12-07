@@ -1,4 +1,5 @@
 #include "training_data_loader_internal.h"
+#include "moe11_context.h"
 
 #include <iostream>
 #include <algorithm>
@@ -485,6 +486,19 @@ static int many_officers(const Position& pos) {
     return std::max(officers(Color::White), officers(Color::Black)) >= 2;
 }
 
+static int moe11_context(const Position& pos) {
+    const auto side = [&](Color c) {
+        const auto pawns = pos.piecesBB(Piece(PieceType::Pawn, c));
+        return Moe11::side(pos.piecesBB(c).count(), pawns.count(),
+                           pos.piecesBB(Piece(PieceType::Rook, c)).count(),
+                           pos.piecesBB(Piece(PieceType::Queen, c)).count(),
+                           pos.piecesBB(Piece(PieceType::Bishop, c)).bits(), pawns.bits());
+    };
+    const Color stm = pos.sideToMove();
+    return Moe11::context(side(stm), side(!stm), int(pos.kingSquare(stm)),
+                          int(pos.kingSquare(!stm)), stm == Color::Black);
+}
+
 int LayerStackKeys::index(const Position& pos) const {
     int index = 0;
     for (const auto& key : keys)
@@ -494,6 +508,11 @@ int LayerStackKeys::index(const Position& pos) const {
 
 std::optional<LayerStackKeys> get_layer_stack_keys(std::string_view names) {
     LayerStackKeys result;
+    if (names == "moe11")
+    {
+        result.keys.push_back({Moe11::ContextCount, moe11_context});
+        return result;
+    }
     std::size_t    start = 0;
 
     while (start < names.size())

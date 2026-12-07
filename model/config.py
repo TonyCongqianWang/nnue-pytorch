@@ -1,5 +1,6 @@
+import math
 from dataclasses import dataclass, field
-from typing import Annotated
+from typing import Annotated, Literal
 
 import tyro
 from tyro.conf import OmitArgPrefixes
@@ -12,6 +13,96 @@ from .quantize import QuantizationConfig
 # 3 layer fully connected network
 @dataclass(kw_only=True)
 class ModelConfig(LayerStacksConfig):
+    moe11: Annotated[bool, tyro.conf.arg(name="moe", aliases=("--moe11",))] = False
+    """Learn one joint route for 64 complete dense stacks."""
+    moe11_alpha: Annotated[
+        float, tyro.conf.arg(name="moe-alpha", aliases=("--moe11-alpha",))
+    ] = 1.0
+    """Weight of the MOE11 candidate routing loss."""
+    moe11_temperature: Annotated[
+        float, tyro.conf.arg(name="moe-temperature", aliases=("--moe11-temperature",))
+    ] = 1.0
+    """Temperature for the biased candidate scores."""
+    moe11_candidates: Annotated[
+        int, tyro.conf.arg(name="moe-candidates", aliases=("--moe11-candidates",))
+    ] = 2
+    """Number of experts in the routing objective, including the hard primary."""
+    moe11_exploration: Annotated[
+        float, tyro.conf.arg(name="moe-exploration", aliases=("--moe11-exploration",))
+    ] = 0.05
+    """Probability of a uniform challenger in Soft2. Soft4 uses ranked candidates."""
+    moe11_dispatch: Annotated[
+        Literal["batch", "persistent"],
+        tyro.conf.arg(name="moe-dispatch", aliases=("--moe11-dispatch",)),
+    ] = "batch"
+    """Use the batch solve for dispatch, or use the persistent bias with next-batch updates."""
+    moe11_bias_decay: Annotated[
+        float, tyro.conf.arg(name="moe-bias-decay", aliases=("--moe11-bias-decay",))
+    ] = 1.0
+    """Multiplier on persistent bias before a training solve."""
+    moe11_bias_update_rate: Annotated[
+        float,
+        tyro.conf.arg(
+            name="moe-bias-update-rate", aliases=("--moe11-bias-update-rate",)
+        ),
+    ] = 0.1
+    """Weight of the batch solution when updating persistent bias."""
+    moe11_score_range: Annotated[
+        float, tyro.conf.arg(name="moe-score-range", aliases=("--moe11-score-range",))
+    ] = 0.0
+    """Maximum per-position logit span. Zero disables the cap."""
+    moe11_bias_span: Annotated[
+        float, tyro.conf.arg(name="moe-bias-span", aliases=("--moe11-bias-span",))
+    ] = 0.0
+    """Maximum span of the controller's solved bias. Zero disables the cap."""
+    moe11_z_loss_weight: Annotated[
+        float,
+        tyro.conf.arg(name="moe-z-loss-weight", aliases=("--moe11-z-loss-weight",)),
+    ] = 1e-4
+    """Weight of the centered pre-bias router z-loss."""
+    moe11_balance: Annotated[
+        bool, tyro.conf.arg(name="moe-balance", aliases=("--moe11-balance",))
+    ] = True
+    """Solve a detached dispatch bias on each training batch."""
+    moe11_probe_seed: Annotated[
+        int, tyro.conf.arg(name="moe-probe-seed", aliases=("--moe11-probe-seed",))
+    ] = 11
+    """Base seed for the checkpointed challenger streams."""
+    moe11_probe_chunk: Annotated[
+        int, tyro.conf.arg(name="moe-probe-chunk", aliases=("--moe11-probe-chunk",))
+    ] = 8192
+    """Maximum rows per no-grad dense probe chunk."""
+
+    def __post_init__(self):
+        if not self.moe11:
+            return
+        for name in ("moe11_score_range", "moe11_bias_span", "moe11_z_loss_weight"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{name} must be finite and nonnegative")
+        if self.moe11_dispatch not in ("batch", "persistent"):
+            raise ValueError("MOE11 dispatch policy must be batch or persistent")
+        if not 0.0 <= self.moe11_bias_decay <= 1.0:
+            raise ValueError("MOE11 bias decay must be between zero and one")
+        if not 0.0 <= self.moe11_bias_update_rate <= 1.0:
+            raise ValueError("MOE11 bias update rate must be between zero and one")
+        if self.ls_remap_data or self.ls_remap_table:
+            raise ValueError(
+                "MOE11 requires all 64 experts; clear layer-stack remapping"
+            )
+        if not math.isfinite(self.moe11_alpha) or self.moe11_alpha < 0:
+            raise ValueError("MOE11 alpha must be finite and nonnegative")
+        if not math.isfinite(self.moe11_temperature) or self.moe11_temperature <= 0:
+            raise ValueError("MOE11 temperature must be finite and positive")
+        if self.moe11_candidates not in (2, 4):
+            raise ValueError("MOE11 supports two or four candidates")
+        if self.moe11_candidates == 4 and self.moe11_exploration:
+            raise ValueError("Set MOE11 exploration to zero for deterministic Soft4")
+        if not 0 <= self.moe11_exploration <= 1 or self.moe11_probe_chunk < 1:
+            raise ValueError(
+                "Invalid MOE11 exploration probability or probe chunk size"
+            )
+
     @staticmethod
     def add_model_args(parser):
         parser.add_argument(

@@ -3,7 +3,7 @@ import struct
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import reduce
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -12,7 +12,30 @@ from torch import nn
 
 from ..config import ModelConfig
 from ..model import NNUEModel
+from ..modules.moe11 import CONTEXTS, EXPERTS, LOADER_KEY, SCHEMA_HASH
 from ..modules.stack_table import table_to_str
+
+
+@torch.no_grad()
+def verify_moe11_lut(checkpoint_model: NNUEModel, exported_model: NNUEModel):
+    router = getattr(checkpoint_model, "router", None)
+    if router is None:
+        return
+    if exported_model.route_lut is None:
+        raise ValueError("MOE11 checkpoint requires a net with a MOE11 routing LUT")
+    expected = router.lookup_table()
+    different = expected != exported_model.route_lut
+    count = int(different.sum())
+    if count:
+        first = int(different.nonzero()[0, 0])
+        raise ValueError(
+            f"MOE11 LUT mismatch on {count:,} of {expected.numel():,} contexts "
+            f"(first context {first}: live {int(expected[first])}, "
+            f"net {int(exported_model.route_lut[first])})"
+        )
+    print(
+        f"MOE11 LUT matches the checkpoint router on all {expected.numel():,} contexts."
+    )
 
 
 def ascii_hist(name, x, bins=7):
@@ -60,6 +83,13 @@ def get_histogram_callback(hist_title: str, verbose: bool):
         print(f"Number of elements: {total_elements}")
         print(f"Minimum value in layer is {min_value}, occurring {num_argmin} times.")
         print(f"Maximum value in layer is {max_value}, occurring {num_argmax} times.")
+        bound = torch.iinfo(values.dtype).max
+        at_bounds = (num_argmin if min_value == -bound else 0) + (
+            num_argmax if max_value == bound else 0
+        )
+        print(
+            f"At quantization bounds: {at_bounds:,} ({at_bounds / total_elements:.4%})"
+        )
         print("-" * 15)
 
     return histogram_callback
@@ -69,6 +99,8 @@ def get_histogram_callback(hist_title: str, verbose: bool):
 VERSION = 0x6A448AFA
 
 STACK_TABLE_HASH = 0x5A7AB1E5
+MATCHED_CONTROL_HASH = 0x4D4F433B
+MATCHED_CONTROL_KEYS = "piececount:queen:manyoffi"
 DEFAULT_DESCRIPTION = "Network trained with the https://github.com/official-stockfish/nnue-pytorch trainer."
 
 
@@ -103,11 +135,16 @@ class NNUEWriter:
         description: str | None = None,
         verbose: bool = False,
         exporter: BufferExporter | CountingExporter | None = None,
+        *,
+        histogram_mode: Literal["none", "aggregate", "all"] = "none",
     ):
         if description is None:
             description = DEFAULT_DESCRIPTION
 
-        self.verbose = verbose
+        if histogram_mode not in ("none", "aggregate", "all"):
+            raise ValueError("histogram_mode must be none, aggregate or all")
+        self.histogram_mode = "all" if verbose else histogram_mode
+        self._layer_histograms: dict[str, list[torch.Tensor]] = {}
 
         if exporter is None:
             exporter = BufferExporter()
@@ -116,17 +153,32 @@ class NNUEWriter:
         fc_hash = self.fc_hash(model)
         layer_stacks = model.layer_stacks
 
-        # 1. Plaintext header
-        self.write_header(model, fc_hash ^ STACK_TABLE_HASH, description)
-
-        self.int32(STACK_TABLE_HASH)
-        self.int32(layer_stacks.raw_count)
-        self.int32(layer_stacks.count)
-        self.exporter.extend(
-            struct.pack(
-                f"<{layer_stacks.raw_count}H", *layer_stacks.stack_fallback.tolist()
+        # The routing hash distinguishes the context LUT from the Cartesian table.
+        learned = model.ls_keys == LOADER_KEY
+        table_hash = STACK_TABLE_HASH
+        if learned:
+            table_hash = SCHEMA_HASH
+        elif model.ls_keys == MATCHED_CONTROL_KEYS:
+            table_hash = MATCHED_CONTROL_HASH
+        self.write_header(model, fc_hash ^ table_hash, description)
+        self.int32(table_hash)
+        if learned:
+            self.int32(CONTEXTS)
+            self.int32(EXPERTS)
+            lut = (
+                model.route_lut
+                if model.route_lut is not None
+                else model.router.lookup_table()
             )
-        )
+            self.write_tensor(lut)
+        else:
+            self.int32(layer_stacks.raw_count)
+            self.int32(layer_stacks.count)
+            self.exporter.extend(
+                struct.pack(
+                    f"<{layer_stacks.raw_count}H", *layer_stacks.stack_fallback.tolist()
+                )
+            )
 
         # 2. Payload (Feature Transformer + Layer Stacks)
         self.int32(model.feature_hash ^ (model.L1 * 2))  # Feature transformer hash
@@ -144,6 +196,11 @@ class NNUEWriter:
             self.write_fc_layer(
                 model, output, layer_stacks.output.layer_key, f"bucket {bucket}"
             )
+        if self.histogram_mode == "aggregate":
+            print_histogram = get_histogram_callback("all experts", True)
+            for name, chunks in self._layer_histograms.items():
+                print_histogram(name, torch.cat(chunks))
+            self._layer_histograms.clear()
 
     @property
     def buf(self) -> bytearray:
@@ -194,7 +251,7 @@ class NNUEWriter:
 
         # biases are exported as i16s
         biases = model.quantization.quantize_feature_transformer_bias(
-            bias, get_histogram_callback("", self.verbose)
+            bias, get_histogram_callback("", self.histogram_mode != "none")
         )
 
         self.write_tensor(biases)
@@ -205,7 +262,9 @@ class NNUEWriter:
             n = f.NUM_REAL_FEATURES
             f_export_dtype = f.EXPORT_WEIGHT_DTYPE
 
-            ft_histogram_callback = get_histogram_callback(f.FEATURE_NAME, self.verbose)
+            ft_histogram_callback = get_histogram_callback(
+                f.FEATURE_NAME, self.histogram_mode != "none"
+            )
             segment_weight = weight[offset : offset + n]
             segment_weight = model.quantization.quantize_feature_transformer_weights(
                 segment_weight, f_export_dtype, ft_histogram_callback
@@ -213,6 +272,11 @@ class NNUEWriter:
             offset += n
 
             self.write_tensor(segment_weight)
+
+    def _collect_layer_histogram(self, name: str, values: torch.Tensor) -> None:
+        self._layer_histograms.setdefault(name, []).append(
+            values.detach().flatten().cpu()
+        )
 
     def write_fc_layer(
         self,
@@ -228,8 +292,13 @@ class NNUEWriter:
         if layer_key is None:
             raise RuntimeError("layer_key required for quantization.")
 
+        callback = (
+            self._collect_layer_histogram
+            if self.histogram_mode == "aggregate"
+            else get_histogram_callback(desc, self.histogram_mode == "all")
+        )
         bias, weight = model.quantization.quantize_fc_layer(
-            bias, weight, layer_key, get_histogram_callback(desc, self.verbose)
+            bias, weight, layer_key, callback
         )
 
         # FC inputs are padded to 32 elements by spec.
@@ -259,31 +328,53 @@ class NNUEReader:
         self.feature_name = feature_name
 
         header_hash = self.read_header()
-        self.read_int32(STACK_TABLE_HASH)
-        raw_count = self.read_int32()
-        stored_count = self.read_int32()
-        remap = list(struct.unpack(f"<{raw_count}H", self.f.read(2 * raw_count)))
-        assert all(f < raw_count and remap[f] == f for f in remap), (
-            "invalid layer-stack table"
-        )
-        assert sum(s == f for s, f in enumerate(remap)) == stored_count, (
-            "layer-stack table count mismatch"
-        )
-        config = replace(config, ls_remap_table=table_to_str(remap))
+        table_hash = self.read_int32()
+        lut = None
+        if table_hash == SCHEMA_HASH:
+            self.read_int32(CONTEXTS)
+            self.read_int32(EXPERTS)
+            raw_lut = bytearray(self.f.read(CONTEXTS))
+            if len(raw_lut) != CONTEXTS:
+                raise EOFError("Truncated MOE11 routing LUT")
+            lut = torch.frombuffer(raw_lut, dtype=torch.uint8)
+            if lut.max().item() >= EXPERTS:
+                raise ValueError("Invalid MOE11 routing LUT")
+            config = replace(config, moe11=True, ls_remap_data="", ls_remap_table="")
+            raw_count = stored_count = EXPERTS
+        elif (
+            table_hash in (STACK_TABLE_HASH, MATCHED_CONTROL_HASH) and not config.moe11
+        ):
+            raw_count = self.read_int32()
+            stored_count = self.read_int32()
+            if table_hash == MATCHED_CONTROL_HASH:
+                if raw_count != EXPERTS:
+                    raise ValueError("Invalid 64-stack control size")
+                config = replace(config, ls_keys=MATCHED_CONTROL_KEYS, ls_factors="")
+            remap = list(struct.unpack(f"<{raw_count}H", self.f.read(2 * raw_count)))
+            assert all(f < raw_count and remap[f] == f for f in remap), (
+                "invalid layer-stack table"
+            )
+            assert sum(s == f for s, f in enumerate(remap)) == stored_count, (
+                "layer-stack table count mismatch"
+            )
+            config = replace(config, ls_remap_table=table_to_str(remap))
+        else:
+            raise ValueError(f"Unsupported routing schema {table_hash:08x}")
 
         self.model = NNUEModel(feature_name, config)
         self.config = config
         fc_hash = NNUEWriter.fc_hash(self.model)
         ls = self.model.layer_stacks
-        expected = (
-            fc_hash ^ self.model.feature_hash ^ (config.L1 * 2) ^ STACK_TABLE_HASH
-        )
+        expected = fc_hash ^ self.model.feature_hash ^ (config.L1 * 2) ^ table_hash
         if header_hash != expected:
             raise ValueError(f"Expected: {expected:x}, got: {header_hash:x}")
         assert ls.count == stored_count and ls.raw_count == raw_count, (
             ls.count,
             stored_count,
         )
+        if lut is not None:
+            self.model.router = None
+            self.model.route_lut = lut
         self.read_int32(
             self.model.feature_hash ^ (self.config.L1 * 2)
         )  # Feature transformer hash

@@ -1,10 +1,13 @@
 import torch
+import torch.distributed as dist
 from torch import Tensor, nn
 from torchmetrics import MeanMetric, MetricCollection
 
 from .config import NNUEConfig
 from .lambda_utils import LambdaController
-from .model import NNUEModel
+from .model import CandidatePredictions, NNUEModel
+from .modules.moe11 import EXPERTS, replace_last_with_uniform_probe, router_z_loss
+from .modules.moe11_gap import gap_loss_histogram, temperature_gradient_agreement
 
 
 def _get_parameters(
@@ -47,19 +50,13 @@ def remap_tablebase_score(
     return torch.where(is_mate, remapped_score, score)
 
 
-def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
+def sf_loss_targets(score, outcome, loss_params, actual_lambda):
     score = remap_tablebase_score(
         score,
         base=loss_params.tb_remap_base,
         scale=loss_params.tb_remap_scale,
         decay=loss_params.tb_remap_decay,
     )
-
-    # convert the network and search scores to an estimate match result
-    # based on the win_rate_model, with scalings and offsets optimized
-    q = (scorenet - loss_params.in_offset) / loss_params.in_scaling
-    qm = (-scorenet - loss_params.in_offset) / loss_params.in_scaling
-    qf = 0.5 * (1.0 + q.sigmoid() - qm.sigmoid())
 
     s = (score - loss_params.out_offset) / loss_params.out_scaling
     sm = (-score - loss_params.out_offset) / loss_params.out_scaling
@@ -71,17 +68,156 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
 
     pt = pf * actual_lambda + t * (1.0 - actual_lambda)
 
+    weights = 1 + (2.0**loss_params.w1 - 1) * torch.pow(
+        (pf - 0.5) ** 2 * pf * (1 - pf), loss_params.w2
+    )
+    return pt, weights
+
+
+def unreduced_sf_loss(scorenet, pt, loss_params):
+    # convert the network and search scores to an estimate match result
+    # based on the win_rate_model, with scalings and offsets optimized
+    q = (scorenet - loss_params.in_offset) / loss_params.in_scaling
+    qm = (-scorenet - loss_params.in_offset) / loss_params.in_scaling
+    qf = 0.5 * (1.0 + q.sigmoid() - qm.sigmoid())
+
     # use a MSE-like loss function
     loss = torch.pow(torch.abs(pt - qf), loss_params.pow_exp)
     if loss_params.qp_asymmetry != 0.0:
         loss = loss * ((qf > pt) * loss_params.qp_asymmetry + 1)
 
-    weights = 1 + (2.0**loss_params.w1 - 1) * torch.pow(
-        (pf - 0.5) ** 2 * pf * (1 - pf), loss_params.w2
-    )
-    loss = (loss * weights).sum() / weights.sum()
-
     return loss
+
+
+def weighted_mean(values, weights):
+    return (values * weights).sum() / weights.sum()
+
+
+def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
+    target, weights = sf_loss_targets(score, outcome, loss_params, actual_lambda)
+    return weighted_mean(unreduced_sf_loss(scorenet, target, loss_params), weights)
+
+
+def soft_route_loss(
+    candidate_scores, primary_loss, challenger_loss, weights, temperature
+):
+    primary_cost = primary_loss.detach()
+    advantage = challenger_loss.detach() - primary_cost
+    # Shift before dividing to keep the winning score finite even at small T.
+    shifted = candidate_scores - candidate_scores.amax(dim=1, keepdim=True).detach()
+    probabilities = (shifted / temperature).softmax(dim=1)
+    expected_cost = primary_cost + (probabilities[:, 1:] * advantage).sum(
+        1, keepdim=True
+    )
+    return weighted_mean(expected_cost, weights), probabilities
+
+
+def calculate_moe11_losses(
+    primary,
+    challenger,
+    candidate_scores,
+    score,
+    outcome,
+    loss_params,
+    actual_lambda,
+    temperature,
+    validation_primary=None,
+    promoted_primary=None,
+    record_gap_loss=False,
+    uniform_challenger=False,
+    record_router_gradients=False,
+):
+    target, weights = sf_loss_targets(
+        score.float(), outcome.float(), loss_params, actual_lambda
+    )
+    primary_cost = unreduced_sf_loss(primary.float(), target, loss_params)
+    challenger_cost = unreduced_sf_loss(challenger.float(), target, loss_params)
+    main = weighted_mean(primary_cost, weights)
+    route, probabilities = soft_route_loss(
+        candidate_scores, primary_cost, challenger_cost, weights, temperature
+    )
+    with torch.no_grad():
+        advantage = primary_cost.detach() - challenger_cost[:, :1]
+        margin = candidate_scores[:, 0] - candidate_scores[:, 1]
+        # Keep the two-candidate diagnostics comparable with Soft2 runs.
+        top_two = probabilities[:, :2]
+        pair_probabilities = top_two / top_two.sum(dim=1, keepdim=True)
+        pair_signal = pair_probabilities[:, :1] * pair_probabilities[:, 1:]
+        metrics = {
+            "main_loss": main.detach(),
+            "route_loss": route.detach(),
+            "tree_sample_fraction": (outcome > 1).float().mean(),
+            "challenger_win_rate": (advantage > 0).float().mean(),
+            "positive_regret": weighted_mean(advantage.clamp_min(0), weights),
+            "challenger_advantage": weighted_mean(advantage, weights),
+            "probability_weighted_advantage": weighted_mean(
+                pair_probabilities[:, 1:] * advantage, weights
+            ),
+            "pair_signal": pair_signal.mean(),
+            "pair_saturation": (pair_signal < 1e-3).float().mean(),
+            "score_margin": margin.mean(),
+            "nonfinite_fraction": (
+                (
+                    ~torch.isfinite(challenger_cost)
+                    | ~torch.isfinite(probabilities[:, 1:])
+                ).any(dim=1, keepdim=True)
+                | ~torch.isfinite(primary_cost)
+            )
+            .float()
+            .mean(),
+        }
+        if candidate_scores.shape[1] == 4:
+            best_challenger = challenger_cost.amin(dim=1, keepdim=True)
+            best_advantage = primary_cost - best_challenger
+            top_two_cost = torch.minimum(primary_cost, challenger_cost[:, :1])
+            extra_wins = challenger_cost[:, 1:] < primary_cost
+            metrics.update(
+                best_challenger_win_rate=(best_advantage > 0).float().mean(),
+                best_challenger_positive_regret=weighted_mean(
+                    best_advantage.clamp_min(0), weights
+                ),
+                best_of_four_gain=weighted_mean(
+                    (top_two_cost - best_challenger).clamp_min(0), weights
+                ),
+                rank_3_score_gap=(
+                    candidate_scores[:, 0] - candidate_scores[:, 2]
+                ).mean(),
+                rank_4_score_gap=(
+                    candidate_scores[:, 0] - candidate_scores[:, 3]
+                ).mean(),
+                extra_probe_mass=probabilities[:, 2:].sum(dim=1).mean(),
+                extra_probe_win_rate=extra_wins.any(dim=1).float().mean(),
+                extra_probe_win_mass=(probabilities[:, 2:] * extra_wins)
+                .sum(dim=1)
+                .mean(),
+            )
+        if validation_primary is not None:
+            positive_regret = weights * advantage.clamp_min(0)
+            # Sum weighted regret and its denominator by frozen primary.
+            values = torch.cat((positive_regret, weights), dim=1).T
+            metrics["expert_regret"] = values.new_zeros((2, EXPERTS)).scatter_add_(
+                1, validation_primary.expand(2, -1), values
+            )
+        if promoted_primary is not None:
+            metrics["promoted_primary_soft_mass"] = (
+                probabilities[:, 0] * promoted_primary
+            ).mean()
+        if record_gap_loss:
+            metrics["gap_loss"] = gap_loss_histogram(
+                candidate_scores, primary_cost - challenger_cost, weights
+            )
+        if record_router_gradients:
+            metrics["gradient_costs"] = torch.cat(
+                (primary_cost, challenger_cost, weights), dim=1
+            )
+        if uniform_challenger:
+            gain = primary_cost - challenger_cost[:, -1:]
+            metrics["uniform_challenger_score_gap"] = metrics.pop("rank_4_score_gap")
+            metrics["uniform_challenger_win_rate"] = (gain > 0).float().mean()
+            metrics["uniform_challenger_positive_regret"] = weighted_mean(
+                gain.clamp_min(0), weights
+            )
+    return main, route, metrics
 
 
 class NNUE(nn.Module):
@@ -117,6 +253,11 @@ class NNUE(nn.Module):
         # The loss runs as ~20 eager pointwise kernels per step outside the
         # compiled model; replaced by a compiled version on request.
         self._sf_loss_fn = calculate_sf_loss
+        self._moe11_loss_fn = calculate_moe11_losses
+        self._routing_sample = None
+        self._routing_sample_contexts = None
+        self._previous_frozen_ids = None
+        self._check_routing_sample = True
 
         self.loss_metrics = MetricCollection(
             {
@@ -130,7 +271,10 @@ class NNUE(nn.Module):
 
     def enable_compiled_loss(self) -> None:
         """Fuse the loss pointwise chain into compiled kernels."""
-        self._sf_loss_fn = torch.compile(calculate_sf_loss)
+        if self.config.model_config.moe11:
+            self._moe11_loss_fn = torch.compile(calculate_moe11_losses)
+        else:
+            self._sf_loss_fn = torch.compile(calculate_sf_loss)
 
     # --- setup optimizers and training hooks ---
     def configure_optimizers(self):
@@ -217,6 +361,15 @@ class NNUE(nn.Module):
             )
             train_params.append({"params": gfb, "lr": LRs[3], "weight_decay": 0.0})
 
+        if getattr(self.model, "router", None) is not None:
+            train_params.append(
+                {
+                    "params": list(self.model.router.parameters()),
+                    "lr": LRs[0],
+                    "weight_decay": 0.0,
+                }
+            )
+
         bucket_mult = optimizer_config.ft_bucket_lr_mult
         threat_mult = optimizer_config.threat_lr_mult
         if (bucket_mult, threat_mult) != (1.0, 1.0):
@@ -259,6 +412,13 @@ class NNUE(nn.Module):
 
         return self.optimizer_wrapper.configure_optimizers(train_params)
 
+    def enable_router_only_training(self):
+        # Keep the original groups so AdamW can load its checkpoint. With no
+        # gradient, AdamW skips evaluator parameters, including weight decay.
+        self.model.requires_grad_(False)
+        self.model.router.requires_grad_(True)
+        self.model.router.probe_outside_top_four = True
+
     # --- train / eval switch ---
     def train(self, mode: bool = True):
         retval = super().train(mode)
@@ -296,6 +456,7 @@ class NNUE(nn.Module):
 
     def on_validation_epoch_start(self):
         self.optimizer_wrapper.on_validation_epoch_start(self)
+        self._check_routing_sample = True
 
     def on_validation_epoch_end(self):
         self.loss_metrics["val_loss_epoch"].reset()
@@ -370,18 +531,201 @@ class NNUE(nn.Module):
 
     # --- Training step implementation ---
 
-    def train_step(self, batch, current_epoch, global_step):
+    def train_step(
+        self,
+        batch,
+        current_epoch,
+        global_step,
+        *,
+        forward=None,
+        record_gap_loss=False,
+        record_router_gradients=False,
+    ):
         _ = current_epoch
-        loss = self.compute_loss(batch, global_step)
-        self.loss_metrics["train_loss_epoch"].update(loss)
-        return {"loss": loss, "train_loss": loss.detach()}
+        predictions = self.predict_batch(
+            batch, global_step, forward=forward, update_routes=True
+        )
+        main, total, metrics = self.compute_losses(
+            predictions,
+            batch,
+            global_step,
+            record_gap_loss=record_gap_loss,
+            record_router_gradients=record_router_gradients,
+        )
+        self.loss_metrics["train_loss_epoch"].update(main.detach())
+        costs = metrics.pop("gradient_costs", None)
+        gradients = (
+            self.router_gradient_components(batch[-1], predictions.route, costs)
+            if costs is not None
+            else None
+        )
+        return {
+            "loss": total,
+            "train_loss": main.detach(),
+            "routing_gap_loss": metrics.pop("gap_loss", None),
+            "routing_gradients": gradients,
+            "routing": metrics,
+        }
+
+    @torch.compiler.disable
+    @torch.enable_grad()
+    def router_gradient_components(self, contexts, route, costs):
+        router = self.model.router
+        mc = self.config.model_config
+        # Detached leaves keep the replay outside DDP and leave real gradients
+        # untouched. Expert outputs, targets and selected IDs are reused.
+        parameters = tuple(p.detach().requires_grad_() for p in router.parameters())
+        raw = router.raw_logits(contexts, parameters)
+        ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
+        routing, _ = soft_route_loss(
+            raw.gather(1, ids),
+            costs[:, :1],
+            costs[:, 1:-1],
+            costs[:, -1:],
+            mc.moe11_temperature,
+        )
+        route_grads = torch.autograd.grad(
+            mc.moe11_alpha * routing, parameters, retain_graph=True
+        )
+        z_grads = torch.autograd.grad(
+            router.z_loss_weight * router_z_loss(raw), parameters
+        )
+        return torch.stack(
+            [
+                torch.cat([g.flatten() for g in gradients])
+                for gradients in (route_grads, z_grads)
+            ]
+        )
 
     @torch.no_grad()
     def val_step(self, batch, current_epoch, global_step):
         _ = current_epoch
-        loss = self.compute_loss(batch, global_step)
-        self.loss_metrics["val_loss_epoch"].update(loss)
-        return {"val_loss": loss}
+        predictions = self.predict_batch(batch, global_step)
+        main, _, metrics = self.compute_losses(
+            predictions, batch, global_step, validation=True, record_gap_loss=True
+        )
+        self.loss_metrics["val_loss_epoch"].update(main)
+        outputs = {"val_loss": main, "routing": metrics}
+        if isinstance(predictions, CandidatePredictions):
+            primary = predictions.route.primary
+            game_or_tree = primary + (batch[4].flatten() > 1).long() * EXPERTS
+            counts = primary.new_zeros(3 * EXPERTS)
+            indices = torch.cat(
+                (game_or_tree, predictions.route.challengers.flatten() + 2 * EXPERTS)
+            )
+            counts.scatter_add_(0, indices, torch.ones_like(indices))
+            outputs["routing_traffic"] = (
+                counts.view(3, EXPERTS),
+                metrics.pop("expert_regret"),
+            )
+            outputs["routing_gap_loss"] = metrics.pop("gap_loss")
+        if metrics and self._check_routing_sample:
+            self._check_routing_sample = False
+            metrics.update(self.routing_sample_metrics(batch, global_step))
+            scores = predictions.route.scores
+            if scores.shape[1] == 4:
+                sample_gaps = scores[:512, :1] - scores[:512, 2:]
+                p50, p95 = torch.quantile(
+                    sample_gaps, scores.new_tensor([0.5, 0.95]), dim=0
+                )
+                metrics.update(
+                    sample_rank_3_gap_p50=p50[0],
+                    sample_rank_3_gap_p95=p95[0],
+                    sample_rank_4_gap_p50=p50[1],
+                    sample_rank_4_gap_p95=p95[1],
+                )
+        return outputs
+
+    @torch.no_grad()
+    def routing_sample_metrics(self, batch, current_step):
+        # Keep the same held-out positions throughout a run. Reuse the already
+        # sampled per-example lambda values and the current warmup phase.
+        if self._routing_sample is None:
+            self._routing_sample = tuple(t[:512].clone() for t in batch)
+            self._routing_sample_contexts = batch[-1].clone()
+        sample = self._routing_sample
+        _, _, _, _, outcome, score, _ = sample
+        actual_lambda = self.current_lambda
+        if actual_lambda.ndim:
+            actual_lambda = actual_lambda[: len(score)]
+            if len(actual_lambda) < len(score):
+                actual_lambda = self.current_lambda.mean()
+        params = self.config.loss_params
+        target, weights = sf_loss_targets(score, outcome, params, actual_lambda)
+        scale = self.model.quantization.nnue2score
+        quantization = self.quantization_flags(current_step)
+        router = self.model.router
+        raw = router.raw_logits(sample[-1])
+        logits = router.dispatch_logits(raw)
+        frozen = router.inference_ids(sample[-1])
+        # Solve on a full batch while scoring every expert on its fixed subset.
+        solved = router.batch_bias(router(self._routing_sample_contexts))
+        live = (logits + solved).argmax(dim=1)
+        ft = self.model.forward_ft(*sample[:4], *quantization)
+        ids = torch.arange(EXPERTS, device=ft.device).expand(len(ft), -1)
+        prepared = self.model.layer_stacks.prepare(quantization[1])
+        predictions = self.model.probe_stacks(ft, ids, *quantization, prepared)
+        costs = unreduced_sf_loss(predictions * scale, target, params)
+        best_cost = costs.amin(dim=1, keepdim=True)
+        metrics = {}
+        if router.probe_outside_top_four:
+            # Replay training's candidate selection on the fixed sample
+            # without updating the controller or evaluating another stack.
+            persistent = router.starting_bias()
+            dispatch = solved if router.dispatch_policy == "batch" else persistent
+            hard_scores = logits + dispatch
+            primary = hard_scores.argmax(dim=1, keepdim=True)
+            other = hard_scores.scatter(1, primary, -torch.inf).topk(3, dim=1)
+            ranked = torch.cat((primary, other.indices), dim=1)
+            generator = torch.Generator(device=logits.device).manual_seed(router.seed)
+            candidates = replace_last_with_uniform_probe(ranked, generator)
+            scores = raw.gather(1, candidates)
+            metrics.update(
+                temperature_gradient_agreement(
+                    sample[-1], candidates, scores, costs, weights
+                )
+            )
+        for name, routed in (
+            ("raw", raw.argmax(dim=1)),
+            ("batch_solve", live),
+            ("export_bias", frozen),
+        ):
+            chosen = costs.gather(1, routed[:, None])
+            rank = (
+                1
+                + (costs < chosen).sum(dim=1, keepdim=True)
+                + ((costs == chosen).sum(dim=1, keepdim=True) - 1) * 0.5
+            )
+            metrics[f"heldout_{name}_loss"] = weighted_mean(chosen, weights)
+            metrics[f"heldout_{name}_rank"] = weighted_mean(rank, weights)
+            metrics[f"heldout_{name}_top16"] = weighted_mean(
+                (rank <= 16).float(), weights
+            )
+            metrics[f"heldout_{name}_regret"] = weighted_mean(
+                chosen - best_cost, weights
+            )
+        top = raw.topk(2, dim=1).values
+        bottom, bottom_ids = raw.topk(2, dim=1, largest=False)
+        gap_quantile = raw.new_tensor(0.95)
+        minimum_counts = bottom_ids[:, 0].bincount(minlength=EXPERTS)
+        if dist.is_available() and dist.is_initialized():
+            dist.all_reduce(minimum_counts)
+        minimum_id = minimum_counts.argmax()
+        metrics.update(
+            heldout_raw_top_gap_p95=torch.quantile(top[:, 0] - top[:, 1], gap_quantile),
+            heldout_raw_bottom_gap_p95=torch.quantile(
+                bottom[:, 1] - bottom[:, 0], gap_quantile
+            ),
+            heldout_raw_min_expert=minimum_id.float(),
+            heldout_raw_min_expert_share=minimum_counts.max() / minimum_counts.sum(),
+        )
+        metrics["heldout_route_disagreement"] = (live != frozen).float().mean()
+        if self._previous_frozen_ids is not None:
+            metrics["heldout_route_churn"] = (
+                (self._previous_frozen_ids != frozen).float().mean()
+            )
+        self._previous_frozen_ids = frozen
+        return metrics
 
     def prefetch_hook(self):
         """``hook(batch)`` for the loader's prefetch thread (DevicePrefetcher), or None: the
@@ -397,42 +741,52 @@ class NNUE(nn.Module):
 
         return hook
 
-    def compute_loss(self, batch: tuple[Tensor, ...], current_step: int):
+    def quantization_flags(self, current_step):
         quantize = current_step >= self.config.fake_quant_warmup_steps
-        (
-            us,
-            them,
-            white_indices,
-            black_indices,
-            _outcome,
-            _score,
-            layer_stack_indices,
-        ) = batch
-        scorenet = self.model(
-            us,
-            them,
-            white_indices,
-            black_indices,
-            layer_stack_indices,
+        return (
             self.config.use_fake_act_quantization and quantize,
             self.config.use_fake_weight_quantization and quantize,
         )
-        return self.compute_loss_with_scorenet(scorenet, batch, current_step)
 
-    def compute_loss_with_scorenet(
-        self, scorenet: Tensor, batch: tuple[Tensor, ...], current_step: int
+    def predict_batch(self, batch, current_step, *, forward=None, update_routes=False):
+        us, them, white_indices, black_indices, _, _, indices = batch
+        forward = self.model if forward is None else forward
+        args = (
+            us,
+            them,
+            white_indices,
+            black_indices,
+            indices,
+            *self.quantization_flags(current_step),
+        )
+        if getattr(self.model, "router", None) is not None:
+            return forward(*args, probe=True, update_routes=update_routes)
+        return forward(*args)
+
+    def compute_loss(self, batch: tuple[Tensor, ...], current_step: int):
+        prediction = self.predict_batch(
+            batch, current_step, update_routes=self.training
+        )
+        return self.compute_loss_with_scorenet(prediction, batch, current_step)
+
+    def compute_loss_with_scorenet(self, scorenet, batch, current_step):
+        main, total, _ = self.compute_losses(scorenet, batch, current_step)
+        return total if self.training else main
+
+    def compute_losses(
+        self,
+        prediction,
+        batch,
+        current_step,
+        *,
+        validation=False,
+        record_gap_loss=False,
+        record_router_gradients=False,
     ):
-        (
-            _us,
-            _them,
-            _white_indices,
-            _black_indices,
-            outcome,
-            score,
-            *_rest,
-        ) = batch
-
-        scorenet = scorenet * self.model.quantization.nnue2score
+        _, _, _, _, outcome, score, _ = batch
+        pair = isinstance(prediction, CandidatePredictions)
+        scale = self.model.quantization.nnue2score
+        scorenet = (prediction.primary if pair else prediction) * scale
 
         actual_lambda = self.lambda_scheduler(
             loss_params=self.config.loss_params,
@@ -442,18 +796,43 @@ class NNUE(nn.Module):
             scorenet=scorenet,
         )
         if not torch.is_tensor(actual_lambda):
-            # A stable tensor input keeps the compiled loss from respecializing
-            # on every schedule value when jitter is disabled.
-            # torch.full fills on the device; new_tensor would copy from pageable host memory,
-            # which synchronizes the host with the GPU every step.
+            # Keep a stable tensor input for the compiled loss as lambda changes.
             actual_lambda = torch.full(
                 (), actual_lambda, dtype=scorenet.dtype, device=scorenet.device
             )
 
         self.current_lambda = actual_lambda.detach()
+        if pair:
+            mc = self.config.model_config
+            main, route, metrics = self._moe11_loss_fn(
+                scorenet,
+                prediction.challengers * scale,
+                prediction.route.scores,
+                score,
+                outcome,
+                self.config.loss_params,
+                actual_lambda,
+                mc.moe11_temperature,
+                prediction.route.primary if validation else None,
+                prediction.route.forced if self.training else None,
+                record_gap_loss=record_gap_loss,
+                uniform_challenger=self.training
+                and self.model.router.probe_outside_top_four,
+                record_router_gradients=record_router_gradients,
+            )
+            metrics["controller_forced"] = prediction.route.forced.float().mean()
+            metrics["dispatch_export_disagreement"] = (
+                prediction.route.disagreement.float().mean()
+            )
+            z_loss = prediction.route.z_loss
+            weighted_z_loss = self.model.router.z_loss_weight * z_loss
+            metrics["router_z_loss"] = z_loss.detach()
+            metrics["weighted_router_z_loss"] = weighted_z_loss.detach()
+            metrics["raw_logit_span"] = prediction.route.raw_logit_span
+            total = main + mc.moe11_alpha * route + weighted_z_loss
+            return main, total, metrics
 
-        sf_loss = self._sf_loss_fn(
+        main = self._sf_loss_fn(
             scorenet, score, outcome, self.config.loss_params, actual_lambda
         )
-
-        return sf_loss
+        return main, main, {}

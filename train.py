@@ -1,8 +1,10 @@
+import hashlib
 import os
 import random
 import signal
 import sys
 import warnings
+from dataclasses import asdict
 
 import numpy as np
 import torch
@@ -15,6 +17,7 @@ import model as M
 from config import TrainingConfig
 from data_loader.config import DataloaderDDPConfig
 from model.modules.layer_stacks import STACK_KEY_STATES, stack_count, stack_keys
+from model.modules.moe11 import BALANCE_POWER
 from model.modules.stack_table import (
     count_stacks,
     fallback_table,
@@ -22,6 +25,7 @@ from model.modules.stack_table import (
     table_from_state_dict,
     table_to_str,
 )
+from model.runtime import configure_matmul
 from trainer.callbacks import (
     CheckpointManager,
     DataLoaderBottleneckMonitor,
@@ -137,6 +141,15 @@ def _normalize_optimizer_and_schedulers(optimizer_and_schedulers):
     return optimizer, normalized_schedulers
 
 
+def frozen_evaluator_digest(model):
+    digest = hashlib.sha256()
+    for parameter in model.parameters():
+        if not parameter.requires_grad:
+            data = parameter.detach().cpu().contiguous().view(torch.uint8).numpy()
+            digest.update(data)
+    return digest.hexdigest()
+
+
 def prepare_stack_table(args) -> None:
     """Take the layer-stack table from the checkpoint being resumed, or build it from --ls-remap-data."""
     mc = args.nnue_config.model_config
@@ -146,6 +159,9 @@ def prepare_stack_table(args) -> None:
         ckpt = torch.load(
             args.resume_from_checkpoint, map_location="cpu", weights_only=False
         )
+        M.use_checkpoint_stack_table(args.nnue_config, ckpt)
+        if mc.moe11:
+            return
         table = table_from_state_dict(ckpt["state_dict"])
         if table is not None:
             mc.ls_remap_table = table
@@ -288,6 +304,20 @@ def main():
         # from .pt the optimizer is only created after the training is started
         nnue.max_epoch = max_epoch
         nnue.num_batches_per_epoch = args.num_batches_per_epoch
+        if (nnue.model.ls_keys == "moe11") != args.nnue_config.model_config.moe11:
+            raise ValueError(
+                "The resumed model and training config must use the same routing schema"
+            )
+        if nnue.model.ls_keys == "moe11" and nnue.model.router is None:
+            raise ValueError(
+                "Resume MOE11 from a trainer checkpoint or model with live router weights"
+            )
+        if nnue.model.ls_keys == "moe11":
+            mc = args.nnue_config.model_config
+            nnue.model.router.exploration = mc.moe11_exploration
+            nnue.model.router.balance = mc.moe11_balance
+            nnue.model.router.dispatch_policy = mc.moe11_dispatch
+            nnue.model.probe_chunk = mc.moe11_probe_chunk
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index
 
@@ -299,7 +329,9 @@ def main():
     np.random.seed(args.seed)
     torch.backends.cudnn.benchmark = True
 
-    if accelerator == "cuda":
+    if args.matmul_precision is not None:
+        configure_matmul(accelerator, args.matmul_precision)
+    elif accelerator == "cuda":
         # With act and weight fake-quantization on, every dense GEMM input is
         # k/128 (k <= 127) and every weight k/128 or k/64, all exact in TF32's
         # 11-bit significand, and products are exact in the fp32 accumulator:
@@ -387,6 +419,8 @@ def main():
     optimizer, schedulers = _normalize_optimizer_and_schedulers(
         optimizer_and_schedulers
     )
+    if args.moe11_router_only:
+        nnue.enable_router_only_training()
 
     refresh_rate = max(1, (args.num_batches_per_epoch + 4) // 5)
     nan_callback = TerminateOnNaN()
@@ -402,13 +436,16 @@ def main():
             rank=rank,
             world_size=world_size,
         ),
-        WeightClipper(input_clipping_interval=args.input_clipping_interval),
         checkpoint_manager,
         SimpleLineLogger(refresh_rate=refresh_rate),
         DataLoaderBottleneckMonitor(train, num_workers=actual_workers),
         TimeLimit(args.max_time),
         nan_callback,
     ]
+    if not args.moe11_router_only:
+        trainer_callbacks.insert(
+            1, WeightClipper(input_clipping_interval=args.input_clipping_interval)
+        )
     if 0 <= args.swa_start_epoch < args.max_epochs:
         swa_callback = ExplicitSWA(args.swa_start_epoch, tb_logger.log_dir)
         trainer_callbacks.append(swa_callback)
@@ -441,6 +478,28 @@ def main():
 
     if args.resume_from_checkpoint:
         trainer.load_checkpoint(args.resume_from_checkpoint)
+    if args.moe11_router_only:
+        router = nnue.model.router
+        if router.num_candidates != 4:
+            raise ValueError("MOE11 router-only training requires a Soft4 checkpoint")
+        # A previous checkpoint carries its own controller settings.
+        if args.moe11_router_only_bias_retention is not None:
+            router.bias_decay = args.moe11_router_only_bias_retention
+        if args.moe11_router_only_bias_update_rate is not None:
+            router.bias_update_rate = args.moe11_router_only_bias_update_rate
+
+    if trainer.routing_diagnostics is not None:
+        trainer.routing_diagnostics.write_settings(
+            {
+                "training_config": asdict(args),
+                "world_size": world_size,
+                "device": str(device),
+                "effective_matmul_precision": torch.get_float32_matmul_precision(),
+                "local_batch_size": per_gpu_batch_size,
+                "balance_power": BALANCE_POWER,
+                "router_at_start_or_resume": nnue.model.router.get_extra_state(),
+            }
+        )
 
     # stop cleanly on SIGTERM: save the checkpoint immediately and exit
     def _handle_sigterm(signum, frame):
@@ -453,7 +512,33 @@ def main():
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
 
+    evaluator_digest = None
+    if args.moe11_router_only:
+        if rank == 0:
+            evaluator_digest = frozen_evaluator_digest(nnue.model)
+            print(
+                f"[MOE11 router-only] step={trainer.global_step} "
+                f"frozen_evaluator_sha256={evaluator_digest} "
+                f"bias_retention={router.bias_decay:g} "
+                f"bias_update_rate={router.bias_update_rate:g} "
+                "training_challengers=two ranked and one uniform outside top four",
+                flush=True,
+            )
+        trainer.validate(val, max_batches=8, routing_scope="router_only_start")
+
     trainer.fit(train, val)
+
+    if evaluator_digest is not None:
+        final_digest = frozen_evaluator_digest(nnue.model)
+        print(
+            f"[MOE11 router-only] step={trainer.global_step} "
+            f"frozen_evaluator_sha256={final_digest}",
+            flush=True,
+        )
+        if final_digest != evaluator_digest:
+            raise RuntimeError(
+                "Frozen MOE11 evaluator changed during router-only training"
+            )
 
     if checkpoint_writer is not None:
         checkpoint_writer.flush()
@@ -464,10 +549,13 @@ def main():
         nnue.eval()
         swa_callback.swap_weights(nnue, to_eval=True)
         if val is not None:
-            trainer.validate(val)
+            trainer.validate(val, routing_scope="swa")
         else:
-            trainer.validate(train)
+            trainer.validate(train, routing_scope="swa_training_data")
+        trainer.finish_routing_diagnostics()
         swa_callback.swap_weights(nnue, to_eval=False)
+    elif not aborted_due_to_nan:
+        trainer.finish_routing_diagnostics(val)
 
     if rank == 0:
         last_savepath = os.path.join(tb_logger.log_dir, "checkpoints", "last.ckpt")

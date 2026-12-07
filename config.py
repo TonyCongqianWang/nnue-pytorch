@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Annotated, Literal
 
 import tyro
 from tyro.conf import (
@@ -11,6 +11,7 @@ from tyro.conf import (
 
 from data_loader.config import DataloaderIOConfig, DataloaderSkipConfig
 from model.config import NNUEConfig
+from model.runtime import MatmulPrecision
 
 
 @dataclass(kw_only=True)
@@ -67,6 +68,9 @@ class TrainingConfig:
     accelerator: Literal["auto", "cuda", "mps", "cpu"] = "auto"
     """Hardware accelerator. 'auto' picks cuda > mps > cpu in order of availability."""
 
+    matmul_precision: MatmulPrecision | None = None
+    """FP32 matrix multiplication policy shared with export and crosscheck when set."""
+
     compile_backend: Literal["inductor", "cudagraphs"] = "inductor"
     """Which backend to use for torch.compile. inductor works well with larger nets, cudagraphs with smaller nets."""
 
@@ -81,6 +85,29 @@ class TrainingConfig:
 
     resume_from_checkpoint: str | None = None
     """Initializes training using a given .ckpt model."""
+
+    moe11_router_only: Annotated[
+        bool, tyro.conf.arg(name="moe-router-only", aliases=("--moe11-router-only",))
+    ] = False
+    """Continue Soft4 from a checkpoint with the evaluator frozen and one uniform challenger outside the top four."""
+
+    moe11_router_only_bias_retention: Annotated[
+        float | None,
+        tyro.conf.arg(
+            name="moe-router-only-bias-retention",
+            aliases=("--moe11-router-only-bias-retention",),
+        ),
+    ] = None
+    """Override the checkpoint's persistent-bias retention for a router-only continuation."""
+
+    moe11_router_only_bias_update_rate: Annotated[
+        float | None,
+        tyro.conf.arg(
+            name="moe-router-only-bias-update-rate",
+            aliases=("--moe11-router-only-bias-update-rate",),
+        ),
+    ] = None
+    """Override the weight of the batch solution in the router-only persistent-bias update."""
 
     network_save_period: int = 20
     """Number of epochs between network snapshots. None to disable."""
@@ -130,6 +157,29 @@ class TrainingConfig:
                 "check_val_every_n_epoch has to be >= 1, "
                 f"got {self.check_val_every_n_epoch}."
             )
+        for value in (
+            self.moe11_router_only_bias_retention,
+            self.moe11_router_only_bias_update_rate,
+        ):
+            if value is not None and (
+                not self.moe11_router_only or not 0 <= value <= 1
+            ):
+                raise ValueError(
+                    "Bias retention and update overrides require router-only training "
+                    "and a value between zero and one"
+                )
+        if self.moe11_router_only:
+            model = self.nnue_config.model_config
+            if not model.moe11 or model.moe11_candidates != 4:
+                raise ValueError("MOE11 router-only training requires Soft4")
+            if not self.resume_from_checkpoint or self.resume_from_model:
+                raise ValueError("MOE11 router-only training requires a checkpoint")
+            if self.nnue_config.optimizer_config.optimizer_name != "adamw":
+                raise ValueError("MOE11 router-only training requires AdamW")
+            if 0 <= self.swa_start_epoch < self.max_epochs:
+                raise ValueError(
+                    "MOE11 router-only training requires SWA to be disabled"
+                )
 
 
 if __name__ == "__main__":

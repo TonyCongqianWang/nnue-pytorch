@@ -35,7 +35,7 @@ def _reference(layer, x, indices, quantize=False):
 @pytest.mark.skipif(
     not OPTIMIZED_AVAILABLE, reason="NVIDIA SM80+, CuPy and Triton required"
 )
-@pytest.mark.parametrize("width", [1024, 1152, 1280])
+@pytest.mark.parametrize("width", [32, 1024, 1152, 1280])
 @pytest.mark.parametrize("batch", [1, 17, 257])
 @pytest.mark.parametrize("concentrated", [False, True])
 @pytest.mark.parametrize("quantize", [False, True])

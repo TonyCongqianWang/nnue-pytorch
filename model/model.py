@@ -18,7 +18,6 @@ class NNUEModel(nn.Module):
         feature_cls = get_feature_cls(feature_name)
         self.L1 = config.L1
         self.L2 = config.L2
-        self.L3 = config.L3
 
         self.quantize_config = config.quantize_config
         self.quantization = QuantizationManager(config.quantize_config)
@@ -33,6 +32,7 @@ class NNUEModel(nn.Module):
         self.layer_stacks = LayerStacks(
             stack_count(stack_keys(config.ls_keys)), config, self.quantization
         )
+        self.L3 = self.layer_stacks.L3
         self.num_ls_buckets = self.layer_stacks.count
 
         self.weight_clipping = self.quantization.generate_weight_clipping_config(self)

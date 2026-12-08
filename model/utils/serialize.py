@@ -131,19 +131,13 @@ class NNUEWriter:
         # 2. Payload (Feature Transformer + Layer Stacks)
         self.int32(model.feature_hash ^ (model.L1 * 2))  # Feature transformer hash
         self.write_feature_transformer(model)
-        for bucket, (l1, l2, output) in enumerate(
-            layer_stacks.get_coalesced_layer_stacks()
-        ):
+        projections = layer_stacks.projections()
+        for bucket, layers in enumerate(layer_stacks.get_coalesced_layer_stacks()):
             self.int32(fc_hash)  # FC layers hash
-            self.write_fc_layer(
-                model, l1, layer_stacks.l1.layer_key, f"bucket {bucket}"
-            )
-            self.write_fc_layer(
-                model, l2, layer_stacks.l2.layer_key, f"bucket {bucket}"
-            )
-            self.write_fc_layer(
-                model, output, layer_stacks.output.layer_key, f"bucket {bucket}"
-            )
+            for layer, projection in zip(layers, projections):
+                self.write_fc_layer(
+                    model, layer, projection.layer_key, f"bucket {bucket}"
+                )
 
     @property
     def buf(self) -> bytearray:
@@ -157,21 +151,15 @@ class NNUEWriter:
         prev_hash ^= model.L1 * 2
 
         # Fully connected layers
-        layers = [
-            model.layer_stacks.l1.linear,
-            model.layer_stacks.l2.linear,
-            model.layer_stacks.output.linear,
-        ]
-        for layer in layers:
-            layer_hash = 0xCC03DAE4
-            layer_hash += layer.out_features // model.num_ls_buckets
+        stacks = model.layer_stacks
+        for layer in stacks.projections():
+            layer_hash = 0xCC03DAE4 + layer.out_features
             layer_hash ^= prev_hash >> 1
             layer_hash ^= (prev_hash << 31) & 0xFFFFFFFF
-            if layer.out_features // model.num_ls_buckets != 1:
-                # Clipped ReLU hash
+            if layer.out_features != 1:
                 layer_hash = (layer_hash + 0x538D24C7) & 0xFFFFFFFF
             prev_hash = layer_hash
-        return layer_hash
+        return prev_hash ^ 0x1C72B7D6 if stacks.residual_blocks else prev_hash
 
     def write_header(self, model: NNUEModel, fc_hash: int, description: str) -> None:
         self.int32(VERSION)  # version
@@ -291,11 +279,7 @@ class NNUEReader:
 
         self.read_feature_transformer(self.model.input)
 
-        layers = [
-            self.model.layer_stacks.l1,
-            self.model.layer_stacks.l2,
-            self.model.layer_stacks.output,
-        ]
+        layers = ls.projections()
         num_ls_buckets = self.model.num_ls_buckets
         l_w_slices = [
             torch.chunk(layer.linear.weight.data, num_ls_buckets, dim=0)

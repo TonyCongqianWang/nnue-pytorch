@@ -361,7 +361,7 @@ def grouped_l1_preferred(count: int) -> bool:
 
 def grouped_l1_applicable(x, weight, bias, count: int) -> bool:
     """Whether the bucketed kernels can replace ``F.linear(x, weight, bias)`` followed by
-    ``select_output``: FP32 K->N, N <= 128, K a multiple of 64 (the kernels' K blocks are
+    ``select_output``: FP32 K->N, N <= 128, K=32 or a multiple of 64 (the kernels' K blocks are
     16/32/64 wide), and a bucket count the router supports (one thread per bucket). The
     caller decides whether the bucketed path wins at this count (grouped_l1_preferred)."""
     if grouped_l1 is None or count < 1:
@@ -374,8 +374,7 @@ def grouped_l1_applicable(x, weight, bias, count: int) -> bool:
         and x.dtype == weight.dtype == bias.dtype == torch.float32
         and not torch.is_autocast_enabled()
         and weight.shape[0] == n * count
-        and 64 <= k <= 4096
-        and k % 64 == 0
+        and (k == 32 or 64 <= k <= 4096 and k % 64 == 0)
         and 1 <= n <= 128
         and count <= 256
         and x.ndim == 2

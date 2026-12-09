@@ -344,11 +344,7 @@ def init_random_weights(model: M.NNUEModel) -> None:
                     p.data.uniform_(min_w * 1.2, max_w * 1.2)
                     touched.add(id(p))
 
-        for ls in [
-            model.layer_stacks.l1,
-            model.layer_stacks.l2,
-            model.layer_stacks.output,
-        ]:
+        for ls in model.layer_stacks.projections():
             if (
                 hasattr(ls, "linear")
                 and hasattr(ls.linear, "bias")

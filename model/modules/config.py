@@ -13,6 +13,8 @@ class LayerStacksConfig:
     """Size of second hidden layer."""
     L3: Annotated[int, tyro.conf.arg(name="l3")] = 32
     """Size of third hidden layer."""
+    residual_blocks: int = 0
+    """Number of 32 → 16 → 32 residual blocks, or zero for the original architecture."""
     ls_factors: Annotated[str, tyro.conf.arg(name="ls-factors")] = (
         "piececount+queen:pawnhalf:manyoffi"
     )

@@ -150,6 +150,9 @@ class QuantizationManager:
         act_scale = self.config.hidden_quantized_one
         return _fake_quantize_acts(preact, act_scale)
 
+    def fake_quantize_residual(self, preact):
+        return _fake_quantize_acts(preact, self.weight_scales_dict["ls_l1_bias"])
+
     def fake_quantize_skip_act(self, preact):
         # currently no separate quantization necessary, but might be necessary in the future if quant schemes change.
         return preact
@@ -177,7 +180,7 @@ class QuantizationManager:
     def generate_weight_clipping_config(
         self, model: "NNUEModel"
     ) -> list[WeightClippingConfig]:
-        return [
+        groups = [
             {
                 "params": [model.layer_stacks.l1.linear.weight],
                 "min_weight": -self.max_hidden_weight[0],
@@ -198,6 +201,16 @@ class QuantizationManager:
                 "stacked_layer": model.layer_stacks.output,
             },
         ]
+        for layer in model.layer_stacks.extra_hidden:
+            groups.append(
+                {
+                    "params": [layer.linear.weight],
+                    "min_weight": -self.max_hidden_weight[1],
+                    "max_weight": self.max_hidden_weight[1],
+                    "stacked_layer": layer,
+                }
+            )
+        return groups
 
     def quantize_feature_transformer_weights(
         self,

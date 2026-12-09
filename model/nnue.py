@@ -99,12 +99,29 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
 
 
 def soft_route_loss(
-    candidate_scores, primary_loss, challenger_loss, weights, temperature
+    candidate_scores,
+    primary_loss,
+    challenger_loss,
+    weights,
+    temperature,
+    *,
+    kl_tau=None,
+    kl_smoothing=0.05,
 ):
     primary_cost = primary_loss.detach()
-    advantage = challenger_loss.detach() - primary_cost
+    challenger_cost = challenger_loss.detach()
+    advantage = challenger_cost - primary_cost
     # Shift before dividing to keep the winning score finite even at small T.
     shifted = candidate_scores - candidate_scores.amax(dim=1, keepdim=True).detach()
+    if kl_tau is not None:
+        costs = torch.cat((primary_cost, challenger_cost), dim=1)
+        target = ((costs.amin(dim=1, keepdim=True) - costs) / kl_tau).softmax(dim=1)
+        target = (1 - kl_smoothing) * target + kl_smoothing / costs.shape[1]
+        log_probabilities = (shifted / temperature).log_softmax(dim=1)
+        divergence = torch.nn.functional.kl_div(
+            log_probabilities, target, reduction="none"
+        ).sum(dim=1, keepdim=True)
+        return weighted_mean(divergence, weights), log_probabilities.exp()
     probabilities = (shifted / temperature).softmax(dim=1)
     expected_cost = primary_cost + (probabilities[:, 1:] * advantage).sum(
         1, keepdim=True
@@ -126,6 +143,9 @@ def calculate_moe11_losses(
     record_gap_loss=False,
     uniform_challenger=False,
     record_router_gradients=False,
+    *,
+    kl_tau=None,
+    kl_smoothing=0.05,
 ):
     target, weights = sf_loss_targets(
         score.float(), outcome.float(), loss_params, actual_lambda
@@ -134,7 +154,13 @@ def calculate_moe11_losses(
     challenger_cost = unreduced_sf_loss(challenger.float(), target, loss_params)
     main = weighted_mean(primary_cost, weights)
     route, probabilities = soft_route_loss(
-        candidate_scores, primary_cost, challenger_cost, weights, temperature
+        candidate_scores,
+        primary_cost,
+        challenger_cost,
+        weights,
+        temperature,
+        kl_tau=kl_tau,
+        kl_smoothing=kl_smoothing,
     )
     with torch.no_grad():
         advantage = primary_cost.detach() - challenger_cost[:, :1]
@@ -166,6 +192,18 @@ def calculate_moe11_losses(
             .float()
             .mean(),
         }
+        if kl_tau is not None:
+            best_loss, best_index = challenger_cost.min(dim=1, keepdim=True)
+            best_probability = probabilities[:, 1:].gather(1, best_index)
+            metrics["kl_overlooked_win_rate"] = weighted_mean(
+                ((best_loss < primary_cost) & (best_probability < 0.05)).float(),
+                weights,
+            )
+            metrics["kl_large_gap_share"] = (
+                (candidate_scores[:, :1] - candidate_scores[:, 1:] >= 1.5)
+                .float()
+                .mean()
+            )
         if candidate_scores.shape[1] == 4:
             best_challenger = challenger_cost.amin(dim=1, keepdim=True)
             best_advantage = primary_cost - best_challenger
@@ -583,6 +621,8 @@ class NNUE(nn.Module):
             costs[:, 1:-1],
             costs[:, -1:],
             mc.moe11_temperature,
+            kl_tau=mc.moe_kl_tau,
+            kl_smoothing=mc.moe_kl_smoothing,
         )
         route_grads = torch.autograd.grad(
             mc.moe11_alpha * routing, parameters, retain_graph=True
@@ -819,6 +859,8 @@ class NNUE(nn.Module):
                 uniform_challenger=self.training
                 and self.model.router.probe_outside_top_four,
                 record_router_gradients=record_router_gradients,
+                kl_tau=mc.moe_kl_tau,
+                kl_smoothing=mc.moe_kl_smoothing,
             )
             metrics["controller_forced"] = prediction.route.forced.float().mean()
             metrics["dispatch_export_disagreement"] = (

@@ -136,6 +136,27 @@ def test_soft4_expected_cost_gradient_rewards_a_better_fourth_expert():
     assert cost_gradient is None
 
 
+def test_forward_kl_corrects_an_overlooked_winner():
+    scores = torch.tensor([[0.94, 0.01, 0.03, 0.02]]).log().mul(0.9).requires_grad_()
+    costs = torch.tensor([[0.0040, 0.0010, 0.0050, 0.0060]], requires_grad=True)
+    kl, probabilities = soft_route_loss(
+        scores,
+        costs[:, :1],
+        costs[:, 1:],
+        torch.ones(1, 1),
+        0.9,
+        kl_tau=0.002,
+        kl_smoothing=0.05,
+    )
+    gradients, cost_gradients = torch.autograd.grad(
+        kl, (scores, costs), allow_unused=True
+    )
+    target = 0.95 * (-costs.detach() / 0.002).softmax(dim=1) + 0.05 / 4
+    torch.testing.assert_close(gradients, (probabilities - target) / 0.9)
+    assert cost_gradients is None
+    assert gradients[0, 0] > 0 and gradients[0, 1] < 0
+
+
 def test_batch_targets_use_fixed_expert_ids_and_linear_recovery():
     from model.modules.moe11 import BALANCE_MAX_STRENGTH, BALANCE_STRENGTH
     from model.modules.moe11_balance import routing_targets

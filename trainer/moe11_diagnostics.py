@@ -220,6 +220,12 @@ class RoutingDiagnostics:
             "training log batches (raw scores)", train_gap_loss.cpu()
         )
         print_gap_loss_summary("validation (raw scores)", self.val_gap_loss.cpu())
+        if "kl_overlooked_win_rate" in metrics:
+            print(
+                f"[MoE KL] val_overlooked_win_rate={metrics['kl_overlooked_win_rate']:.2%} "
+                f"val_gap_ge_1_5={metrics['kl_large_gap_share']:.2%}",
+                flush=True,
+            )
         if "routing_grad_norm" in self.train_metrics:
             print(
                 "[MOE11 router gradients] "

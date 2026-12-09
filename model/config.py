@@ -24,6 +24,10 @@ class ModelConfig(LayerStacksConfig):
         float, tyro.conf.arg(name="moe-temperature", aliases=("--moe11-temperature",))
     ] = 1.0
     """Temperature for the biased candidate scores."""
+    moe_kl_tau: float | None = None
+    """Candidate loss temperature for forward KL. None uses expected loss."""
+    moe_kl_smoothing: float = 0.05
+    """Uniform smoothing fraction for the KL target distribution."""
     moe11_candidates: Annotated[
         int, tyro.conf.arg(name="moe-candidates", aliases=("--moe11-candidates",))
     ] = 2
@@ -99,6 +103,12 @@ class ModelConfig(LayerStacksConfig):
             raise ValueError("MOE11 alpha must be finite and nonnegative")
         if not math.isfinite(self.moe11_temperature) or self.moe11_temperature <= 0:
             raise ValueError("MOE11 temperature must be finite and positive")
+        if self.moe_kl_tau is not None and (
+            not math.isfinite(self.moe_kl_tau) or self.moe_kl_tau <= 0
+        ):
+            raise ValueError("MoE KL tau must be finite and positive")
+        if not 0 <= self.moe_kl_smoothing <= 1:
+            raise ValueError("MoE KL smoothing must be between zero and one")
         if self.moe11_candidates not in (2, 4):
             raise ValueError("MOE11 supports two or four candidates")
         if self.moe11_candidates == 4 and self.moe11_exploration:

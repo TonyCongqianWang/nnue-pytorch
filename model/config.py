@@ -6,6 +6,7 @@ import tyro
 from tyro.conf import OmitArgPrefixes
 
 from .modules import FeatureConfig, LayerStacksConfig
+from .modules.moe11 import BALANCE_POWER
 from .optimizers import OptimizerConfig
 from .quantize import QuantizationConfig
 
@@ -64,6 +65,8 @@ class ModelConfig(LayerStacksConfig):
         bool, tyro.conf.arg(name="moe-balance", aliases=("--moe11-balance",))
     ] = True
     """Solve a detached dispatch bias on each training batch."""
+    moe_balance_power: float = BALANCE_POWER
+    """Exponent applied to the one-based expert rank to set target traffic."""
     moe11_probe_seed: Annotated[
         int, tyro.conf.arg(name="moe-probe-seed", aliases=("--moe11-probe-seed",))
     ] = 11
@@ -86,6 +89,8 @@ class ModelConfig(LayerStacksConfig):
             raise ValueError("MOE11 bias decay must be between zero and one")
         if not 0.0 <= self.moe11_bias_update_rate <= 1.0:
             raise ValueError("MOE11 bias update rate must be between zero and one")
+        if not math.isfinite(self.moe_balance_power) or self.moe_balance_power > 0:
+            raise ValueError("MoE balance power must be finite and nonpositive")
         if self.ls_remap_data or self.ls_remap_table:
             raise ValueError(
                 "MOE11 requires all 64 experts; clear layer-stack remapping"

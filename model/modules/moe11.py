@@ -19,7 +19,7 @@ CONTEXTS = MATERIAL_STATES**2 * GEOMETRY_STATES
 SCHEMA_HASH = 0x4D4F453C
 LOADER_KEY = "moe11"
 EMBEDDING_DIM = 512
-BALANCE_POWER = 0.65
+BALANCE_POWER = -0.65
 BALANCE_STRENGTH = 0.50
 BALANCE_MAX_STRENGTH = 1.0
 TRAFFIC_DECAY = 0.90
@@ -99,6 +99,7 @@ class JointRouter(nn.Module):
         num_candidates: int = 2,
         bias_decay: float = 1.0,
         bias_update_rate: float = 0.1,
+        balance_power: float = BALANCE_POWER,
     ):
         super().__init__()
         self.exploration = exploration
@@ -126,17 +127,17 @@ class JointRouter(nn.Module):
         self.register_buffer(
             "uniform", torch.full((EXPERTS,), 1 / EXPERTS), persistent=False
         )
-        self._init_controller_diagnostics()
+        self._init_controller_diagnostics(balance_power)
         self._init_bias_diagnostics()
         self.register_buffer("traffic_ema", self.uniform.clone())
         self.register_buffer("primary_counts", torch.zeros(EXPERTS, dtype=torch.int64))
         self.register_buffer("probe_counts", torch.zeros_like(self.primary_counts))
 
-    def _init_controller_diagnostics(self):
+    def _init_controller_diagnostics(self, balance_power: float = BALANCE_POWER):
         target = (
             torch.arange(1, EXPERTS + 1, device=self.uniform.device)
             .float()
-            .pow(-BALANCE_POWER)
+            .pow(balance_power)
         )
         self.register_buffer("rank_target", target / target.sum(), persistent=False)
         for name in (

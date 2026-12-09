@@ -159,7 +159,7 @@ class NNUEWriter:
             if layer.out_features != 1:
                 layer_hash = (layer_hash + 0x538D24C7) & 0xFFFFFFFF
             prev_hash = layer_hash
-        return prev_hash ^ 0x1C72B7D6 if stacks.residual_blocks else prev_hash
+        return prev_hash ^ 0x6654121C if stacks.residual_blocks else prev_hash
 
     def write_header(self, model: NNUEModel, fc_hash: int, description: str) -> None:
         self.int32(VERSION)  # version

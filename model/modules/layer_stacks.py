@@ -70,7 +70,9 @@ class LayerStacks(nn.Module):
         )
         self.extra_hidden = nn.ModuleList()
         if self.residual_blocks:
-            self.l2 = StackedLinear(self.L2, self.L3, raw_count, quantization, "ls_l2")
+            self.l2 = StackedLinear(
+                2 * self.L2, self.L3, raw_count, quantization, "ls_l2"
+            )
             self.extra_hidden.append(
                 StackedLinear(self.L3, self.L2, raw_count, quantization, "ls_l2")
             )
@@ -78,14 +80,14 @@ class LayerStacks(nn.Module):
                 self.extra_hidden.extend(
                     (
                         StackedLinear(
-                            self.L2, self.L3, raw_count, quantization, "ls_l2"
+                            2 * self.L2, self.L3, raw_count, quantization, "ls_l2"
                         ),
                         StackedLinear(
                             self.L3, self.L2, raw_count, quantization, "ls_l2"
                         ),
                     )
                 )
-            readout_inputs = self.L2
+            readout_inputs = 2 * self.L2
         else:
             self.l2 = StackedLinear(
                 self.L2 * 2, self.L3, raw_count, quantization, "ls_l2"
@@ -190,17 +192,22 @@ class LayerStacks(nn.Module):
                 value = q.fake_quantize_ls_act(value)
             return q.clip_ls_act(value)
 
+        def split_activation(value):
+            return torch.cat((activation(value), activation(-value)), dim=1)
+
         state = self.l1(x, ls_indices, fake_quantize_weights)
         hidden = self.projections()[1:-1]
         for reduce, project in zip(hidden[::2], hidden[1::2]):
-            hidden_act = reduce(activation(state), ls_indices, fake_quantize_weights)
+            hidden_act = reduce(
+                split_activation(state), ls_indices, fake_quantize_weights
+            )
             hidden_act = activation(hidden_act.clamp_min(0).square())
             branch = project(hidden_act, ls_indices, fake_quantize_weights)
             state = (state + branch) * 0.5
             if fake_quantize_acts:
                 state = q.fake_quantize_residual(state)
 
-        score = self.output(activation(state), ls_indices, fake_quantize_weights)
+        score = self.output(split_activation(state), ls_indices, fake_quantize_weights)
         score = score + (state[:, -2:-1] - state[:, -1:])
         return q.fake_quantize_output(score) if fake_quantize_acts else score
 

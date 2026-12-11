@@ -46,14 +46,27 @@ def router_gradient_metrics(gradients, world_size):
     if world_size > 1:
         dist.all_reduce(gradients)
         gradients /= world_size
-    routing, z = gradients.unbind()
-    routing_norm, z_norm = gradients.norm(dim=1).unbind()
-    return {
-        "routing_grad_norm": routing_norm,
-        "z_loss_grad_norm": z_norm,
-        "routing_to_z_grad_ratio": routing_norm / z_norm,
-        "routing_z_grad_cosine": torch.dot(routing, z) / (routing_norm * z_norm),
-    }
+    routing, z, *correction = gradients.unbind()
+    metrics = {}
+    if correction:
+        (margin,) = correction
+        base_norm = routing.norm()
+        margin_norm = margin.norm()
+        metrics.update(
+            base_routing_grad_norm=base_norm,
+            margin_grad_norm=margin_norm,
+            margin_to_base_grad_ratio=margin_norm / base_norm.clamp_min(1e-12),
+        )
+        routing = routing + margin
+    routing_norm = routing.norm()
+    z_norm = z.norm()
+    metrics.update(
+        routing_grad_norm=routing_norm,
+        z_loss_grad_norm=z_norm,
+        routing_to_z_grad_ratio=routing_norm / z_norm,
+        routing_z_grad_cosine=torch.dot(routing, z) / (routing_norm * z_norm),
+    )
+    return metrics
 
 
 def print_gap_loss_summary(label, stats):
@@ -233,6 +246,18 @@ class RoutingDiagnostics:
                 f"weighted_z={self.train_metrics['z_loss_grad_norm']:.5g} "
                 f"ratio={self.train_metrics['routing_to_z_grad_ratio']:.4f} "
                 f"cosine={self.train_metrics['routing_z_grad_cosine']:+.4f}",
+                flush=True,
+            )
+        if "margin_clear_miss_rate" in metrics:
+            print(
+                f"[MoE margin] val_clear_miss_rate={metrics['margin_clear_miss_rate']:.2%}",
+                flush=True,
+            )
+        if "margin_grad_norm" in self.train_metrics:
+            print(
+                f"[MoE margin gradients] weighted_base={self.train_metrics['base_routing_grad_norm']:.5g} "
+                f"weighted_correction={self.train_metrics['margin_grad_norm']:.5g} "
+                f"correction_to_base={self.train_metrics['margin_to_base_grad_ratio']:.4f}",
                 flush=True,
             )
         if "uniform_challenger_win_rate" in self.train_metrics:

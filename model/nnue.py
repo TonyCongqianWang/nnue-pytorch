@@ -129,6 +129,23 @@ def soft_route_loss(
     return weighted_mean(expected_cost, weights), probabilities
 
 
+def challenger_margin_loss(
+    candidate_scores, primary_cost, challenger_cost, weights, margin, gain_scale
+):
+    winner_cost, winner_id = challenger_cost.detach().min(dim=1, keepdim=True)
+    gain = (primary_cost.detach() - winner_cost).clamp_min(0)
+    lead = candidate_scores[:, 1:].gather(1, winner_id) - candidate_scores[:, :1]
+    shortfall = (margin - lead).clamp_min(0)
+    # A Huber hinge has constant slope on large errors and zero slope at the margin.
+    quadratic = shortfall.clamp_max(margin)
+    hinge = shortfall - quadratic + quadratic.square() / (2 * margin)
+    loss = weighted_mean((gain / gain_scale).clamp_max(1) * hinge, weights)
+    clear_miss = weighted_mean(
+        ((gain >= gain_scale) & (lead.detach() <= 0)).float(), weights
+    )
+    return loss, clear_miss
+
+
 def calculate_moe11_losses(
     primary,
     challenger,
@@ -146,6 +163,9 @@ def calculate_moe11_losses(
     *,
     kl_tau=None,
     kl_smoothing=0.05,
+    margin_weight=0.0,
+    margin=0.35,
+    margin_gain_scale=0.002,
 ):
     target, weights = sf_loss_targets(
         score.float(), outcome.float(), loss_params, actual_lambda
@@ -255,6 +275,17 @@ def calculate_moe11_losses(
             metrics["uniform_challenger_positive_regret"] = weighted_mean(
                 gain.clamp_min(0), weights
             )
+    if margin_weight:
+        correction, clear_miss = challenger_margin_loss(
+            candidate_scores,
+            primary_cost,
+            challenger_cost,
+            weights,
+            margin,
+            margin_gain_scale,
+        )
+        metrics["weighted_margin_loss"] = margin_weight * correction
+        metrics["margin_clear_miss_rate"] = clear_miss
     return main, route, metrics
 
 
@@ -615,8 +646,9 @@ class NNUE(nn.Module):
         parameters = tuple(p.detach().requires_grad_() for p in router.parameters())
         raw = router.raw_logits(contexts, parameters)
         ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
+        candidate_scores = raw.gather(1, ids)
         routing, _ = soft_route_loss(
-            raw.gather(1, ids),
+            candidate_scores,
             costs[:, :1],
             costs[:, 1:-1],
             costs[:, -1:],
@@ -628,13 +660,25 @@ class NNUE(nn.Module):
             mc.moe11_alpha * routing, parameters, retain_graph=True
         )
         z_grads = torch.autograd.grad(
-            router.z_loss_weight * router_z_loss(raw), parameters
+            router.z_loss_weight * router_z_loss(raw),
+            parameters,
+            retain_graph=bool(mc.moe_margin_weight),
         )
+        components = [route_grads, z_grads]
+        if mc.moe_margin_weight:
+            correction, _ = challenger_margin_loss(
+                candidate_scores,
+                costs[:, :1],
+                costs[:, 1:-1],
+                costs[:, -1:],
+                mc.moe_margin,
+                mc.moe_margin_gain_scale,
+            )
+            components.append(
+                torch.autograd.grad(mc.moe_margin_weight * correction, parameters)
+            )
         return torch.stack(
-            [
-                torch.cat([g.flatten() for g in gradients])
-                for gradients in (route_grads, z_grads)
-            ]
+            [torch.cat([g.flatten() for g in gradients]) for gradients in components]
         )
 
     @torch.no_grad()
@@ -861,6 +905,9 @@ class NNUE(nn.Module):
                 record_router_gradients=record_router_gradients,
                 kl_tau=mc.moe_kl_tau,
                 kl_smoothing=mc.moe_kl_smoothing,
+                margin_weight=mc.moe_margin_weight,
+                margin=mc.moe_margin,
+                margin_gain_scale=mc.moe_margin_gain_scale,
             )
             metrics["controller_forced"] = prediction.route.forced.float().mean()
             metrics["dispatch_export_disagreement"] = (
@@ -872,6 +919,10 @@ class NNUE(nn.Module):
             metrics["weighted_router_z_loss"] = weighted_z_loss.detach()
             metrics["raw_logit_span"] = prediction.route.raw_logit_span
             total = main + mc.moe11_alpha * route + weighted_z_loss
+            if mc.moe_margin_weight:
+                margin_loss = metrics["weighted_margin_loss"]
+                total = total + margin_loss
+                metrics["weighted_margin_loss"] = margin_loss.detach()
             return main, total, metrics
 
         main = self._sf_loss_fn(

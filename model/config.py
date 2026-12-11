@@ -28,6 +28,12 @@ class ModelConfig(LayerStacksConfig):
     """Candidate loss temperature for forward KL. None uses expected loss."""
     moe_kl_smoothing: float = 0.05
     """Uniform smoothing fraction for the KL target distribution."""
+    moe_margin_weight: float = 0.0
+    """Auxiliary weight for correcting missed winning challengers."""
+    moe_margin: float = 0.35
+    """Raw score lead at which the challenger correction stops."""
+    moe_margin_gain_scale: float = 0.002
+    """Loss advantage at which the correction reaches full weight."""
     moe11_candidates: Annotated[
         int, tyro.conf.arg(name="moe-candidates", aliases=("--moe11-candidates",))
     ] = 2
@@ -109,6 +115,16 @@ class ModelConfig(LayerStacksConfig):
             raise ValueError("MoE KL tau must be finite and positive")
         if not 0 <= self.moe_kl_smoothing <= 1:
             raise ValueError("MoE KL smoothing must be between zero and one")
+        if not math.isfinite(self.moe_margin_weight) or self.moe_margin_weight < 0:
+            raise ValueError("MoE margin weight must be finite and nonnegative")
+        if self.moe_margin_weight:
+            if not math.isfinite(self.moe_margin) or self.moe_margin <= 0:
+                raise ValueError("MoE margin must be finite and positive")
+            if (
+                not math.isfinite(self.moe_margin_gain_scale)
+                or self.moe_margin_gain_scale <= 0
+            ):
+                raise ValueError("MoE margin gain scale must be finite and positive")
         if self.moe11_candidates not in (2, 4):
             raise ValueError("MOE11 supports two or four candidates")
         if self.moe11_candidates == 4 and self.moe11_exploration:

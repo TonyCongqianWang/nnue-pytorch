@@ -14,6 +14,7 @@ from model.nnue import (
     NNUE,
     calculate_moe11_losses,
     calculate_sf_loss,
+    challenger_margin_loss,
     soft_route_loss,
 )
 from model.utils.serialize import NNUEReader, NNUEWriter, verify_moe11_lut
@@ -133,6 +134,41 @@ def test_soft4_expected_cost_gradient_rewards_a_better_fourth_expert():
         gradient, probabilities * (costs - expected) / temperature
     )
     assert gradient[0, 3] < 0
+    assert cost_gradient is None
+
+
+def test_challenger_margin_corrects_only_the_missed_winner():
+    scores = torch.tensor(
+        [
+            [0.0, -1.0, -2.0, -3.0],
+            [0.0, -8.0, -2.0, -3.0],
+            [0.0, 0.4, -2.0, -3.0],
+            [0.0, -1.0, -2.0, -3.0],
+            [0.0, -1.0, -2.0, -3.0],
+        ],
+        requires_grad=True,
+    )
+    costs = torch.tensor(
+        [
+            [0.004, 0.001, 0.007, 0.005],
+            [0.004, 0.001, 0.007, 0.005],
+            [0.004, 0.001, 0.007, 0.005],
+            [0.001, 0.004, 0.007, 0.005],
+            [0.004, 0.0039, 0.007, 0.005],
+        ],
+        requires_grad=True,
+    )
+    loss, clear_miss = challenger_margin_loss(
+        scores, costs[:, :1], costs[:, 1:], torch.ones(5, 1), 0.35, 0.002
+    )
+    gradient, cost_gradient = torch.autograd.grad(
+        loss, (scores, costs), allow_unused=True
+    )
+    expected = torch.tensor([[0.2, -0.2, 0, 0]]).repeat(5, 1)
+    expected[2:4].zero_()
+    expected[4] *= 0.05
+    torch.testing.assert_close(gradient, expected)
+    torch.testing.assert_close(clear_miss, torch.tensor(0.4))
     assert cost_gradient is None
 
 

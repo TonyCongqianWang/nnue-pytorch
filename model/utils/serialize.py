@@ -171,7 +171,11 @@ class NNUEWriter:
                 # Clipped ReLU hash
                 layer_hash = (layer_hash + 0x538D24C7) & 0xFFFFFFFF
             prev_hash = layer_hash
-        return layer_hash
+        return (
+            layer_hash ^ 0x8DE55D22
+            if getattr(model.layer_stacks, "l3_asym_square", False)
+            else layer_hash
+        )
 
     def write_header(self, model: NNUEModel, fc_hash: int, description: str) -> None:
         self.int32(VERSION)  # version

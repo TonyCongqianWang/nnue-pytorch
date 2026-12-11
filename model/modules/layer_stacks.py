@@ -54,6 +54,7 @@ class LayerStacks(nn.Module):
         self.L1 = config.L1
         self.L2 = config.L2
         self.L3 = config.L3
+        self.l3_asym_square = config.l3_asym_square
         self.quantization = quantization
 
         # Factorizer only for the first layer because later
@@ -66,7 +67,11 @@ class LayerStacks(nn.Module):
         self.l2 = StackedLinear(self.L2 * 2, self.L3, raw_count, quantization, "ls_l2")
 
         self.output = StackedLinear(
-            self.L2 * 2 + self.L3 * 2, 1, raw_count, quantization, "ls_output"
+            self.L2 * 2 + self.L3 * (1 if self.l3_asym_square else 2),
+            1,
+            raw_count,
+            quantization,
+            "ls_output",
         )
         if count != raw_count:
             for layer in (self.l1, self.l2, self.output):
@@ -111,16 +116,19 @@ class LayerStacks(nn.Module):
         l2c_ = self.l2(l1x_, ls_indices, fake_quantize_weights)
         l2x_ = l2c_
 
-        l2_sqr = torch.pow(l2x_, 2.0)
+        asym_square = getattr(self, "l3_asym_square", False)
+        l2_sqr = (l2x_.clamp_min(0) if asym_square else l2x_).square()
         if fake_quantize_acts:
             l2_sqr = self.quantization.fake_quantize_ls_act(l2_sqr)
 
         l2_sqr = l2_sqr * (self.quantization.sqr_crelu_correction_factor)
 
-        if fake_quantize_acts:
-            l2x_ = self.quantization.fake_quantize_ls_act(l2x_)
-
-        l2x_ = torch.cat([l2_sqr, l2x_], dim=1)
+        if asym_square:
+            l2x_ = l2_sqr
+        else:
+            if fake_quantize_acts:
+                l2x_ = self.quantization.fake_quantize_ls_act(l2x_)
+            l2x_ = torch.cat([l2_sqr, l2x_], dim=1)
         l2x_ = self.quantization.clip_ls_act(l2x_)
 
         l3_input = torch.cat([l1x_, l2x_], dim=1)

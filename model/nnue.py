@@ -184,7 +184,7 @@ def calculate_moe11_losses(
     )
     with torch.no_grad():
         advantage = primary_cost.detach() - challenger_cost[:, :1]
-        margin = candidate_scores[:, 0] - candidate_scores[:, 1]
+        score_margin = candidate_scores[:, 0] - candidate_scores[:, 1]
         # Keep the two-candidate diagnostics comparable with Soft2 runs.
         top_two = probabilities[:, :2]
         pair_probabilities = top_two / top_two.sum(dim=1, keepdim=True)
@@ -201,7 +201,7 @@ def calculate_moe11_losses(
             ),
             "pair_signal": pair_signal.mean(),
             "pair_saturation": (pair_signal < 1e-3).float().mean(),
-            "score_margin": margin.mean(),
+            "score_margin": score_margin.mean(),
             "nonfinite_fraction": (
                 (
                     ~torch.isfinite(challenger_cost)

@@ -250,7 +250,8 @@ class RoutingDiagnostics:
             )
         if "margin_clear_miss_rate" in metrics:
             print(
-                f"[MoE margin] val_clear_miss_rate={metrics['margin_clear_miss_rate']:.2%}",
+                f"[MoE margin] val_clear_miss_rate={metrics['margin_clear_miss_rate']:.2%} "
+                f"val_clear_win_at_or_below_5pct_mass={metrics['margin_low_probability_win_rate']:.2%}",
                 flush=True,
             )
         if "margin_grad_norm" in self.train_metrics:

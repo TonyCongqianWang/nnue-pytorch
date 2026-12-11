@@ -130,7 +130,14 @@ def soft_route_loss(
 
 
 def challenger_margin_loss(
-    candidate_scores, primary_cost, challenger_cost, weights, margin, gain_scale
+    candidate_scores,
+    probabilities,
+    primary_cost,
+    challenger_cost,
+    weights,
+    margin,
+    gain_scale,
+    max_amplification=1.0,
 ):
     winner_cost, winner_id = challenger_cost.detach().min(dim=1, keepdim=True)
     gain = (primary_cost.detach() - winner_cost).clamp_min(0)
@@ -139,11 +146,18 @@ def challenger_margin_loss(
     # A Huber hinge has constant slope on large errors and zero slope at the margin.
     quadratic = shortfall.clamp_max(margin)
     hinge = shortfall - quadratic + quadratic.square() / (2 * margin)
-    loss = weighted_mean((gain / gain_scale).clamp_max(1) * hinge, weights)
-    clear_miss = weighted_mean(
-        ((gain >= gain_scale) & (lead.detach() <= 0)).float(), weights
+    winner_probability = probabilities.detach()[:, 1:].gather(1, winner_id)
+    probability_ramp = ((0.25 - winner_probability) / (0.25 - 0.01)).clamp(0, 1)
+    amplification = 1 + (max_amplification - 1) * probability_ramp
+    loss = weighted_mean(
+        (gain / gain_scale).clamp_max(1) * amplification * hinge, weights
     )
-    return loss, clear_miss
+    clear_win = gain >= gain_scale
+    clear_miss = weighted_mean((clear_win & (lead.detach() <= 0)).float(), weights)
+    low_probability_win = weighted_mean(
+        (clear_win & (winner_probability <= 0.05)).float(), weights
+    )
+    return loss, clear_miss, low_probability_win
 
 
 def calculate_moe11_losses(
@@ -166,6 +180,7 @@ def calculate_moe11_losses(
     margin_weight=0.0,
     margin=0.35,
     margin_gain_scale=0.002,
+    margin_max_amplification=1.0,
 ):
     target, weights = sf_loss_targets(
         score.float(), outcome.float(), loss_params, actual_lambda
@@ -276,16 +291,19 @@ def calculate_moe11_losses(
                 gain.clamp_min(0), weights
             )
     if margin_weight:
-        correction, clear_miss = challenger_margin_loss(
+        correction, clear_miss, low_probability_win = challenger_margin_loss(
             candidate_scores,
+            probabilities,
             primary_cost,
             challenger_cost,
             weights,
             margin,
             margin_gain_scale,
+            margin_max_amplification,
         )
         metrics["weighted_margin_loss"] = margin_weight * correction
         metrics["margin_clear_miss_rate"] = clear_miss
+        metrics["margin_low_probability_win_rate"] = low_probability_win
     return main, route, metrics
 
 
@@ -647,7 +665,7 @@ class NNUE(nn.Module):
         raw = router.raw_logits(contexts, parameters)
         ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
         candidate_scores = raw.gather(1, ids)
-        routing, _ = soft_route_loss(
+        routing, probabilities = soft_route_loss(
             candidate_scores,
             costs[:, :1],
             costs[:, 1:-1],
@@ -666,13 +684,15 @@ class NNUE(nn.Module):
         )
         components = [route_grads, z_grads]
         if mc.moe_margin_weight:
-            correction, _ = challenger_margin_loss(
+            correction, _, _ = challenger_margin_loss(
                 candidate_scores,
+                probabilities,
                 costs[:, :1],
                 costs[:, 1:-1],
                 costs[:, -1:],
                 mc.moe_margin,
                 mc.moe_margin_gain_scale,
+                mc.moe_margin_max_amplification,
             )
             components.append(
                 torch.autograd.grad(mc.moe_margin_weight * correction, parameters)
@@ -908,6 +928,7 @@ class NNUE(nn.Module):
                 margin_weight=mc.moe_margin_weight,
                 margin=mc.moe_margin,
                 margin_gain_scale=mc.moe_margin_gain_scale,
+                margin_max_amplification=mc.moe_margin_max_amplification,
             )
             metrics["controller_forced"] = prediction.route.forced.float().mean()
             metrics["dispatch_export_disagreement"] = (

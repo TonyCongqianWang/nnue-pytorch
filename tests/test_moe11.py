@@ -158,8 +158,14 @@ def test_challenger_margin_corrects_only_the_missed_winner():
         ],
         requires_grad=True,
     )
-    loss, clear_miss = challenger_margin_loss(
-        scores, costs[:, :1], costs[:, 1:], torch.ones(5, 1), 0.35, 0.002
+    loss, clear_miss, _ = challenger_margin_loss(
+        scores,
+        scores.softmax(1),
+        costs[:, :1],
+        costs[:, 1:],
+        torch.ones(5, 1),
+        0.35,
+        0.002,
     )
     gradient, cost_gradient = torch.autograd.grad(
         loss, (scores, costs), allow_unused=True
@@ -170,6 +176,38 @@ def test_challenger_margin_corrects_only_the_missed_winner():
     torch.testing.assert_close(gradient, expected)
     torch.testing.assert_close(clear_miss, torch.tensor(0.4))
     assert cost_gradient is None
+
+
+def test_challenger_margin_amplifies_only_the_low_probability_winner():
+    winner_mass = torch.tensor([0.25, 0.13, 0.01, 0.001])
+    excluded_mass = torch.full((4,), 0.03)
+    probabilities = torch.stack(
+        (
+            1 - winner_mass - 2 * excluded_mass,
+            excluded_mass,
+            winner_mass,
+            excluded_mass,
+        ),
+        dim=1,
+    )
+    scores = (0.75 * probabilities.log()).requires_grad_()
+    costs = torch.tensor([[0.004, 0.007, 0.001, 0.005]]).expand(4, -1)
+
+    loss, _, low_probability_win = challenger_margin_loss(
+        scores,
+        (scores / 0.75).softmax(1),
+        costs[:, :1],
+        costs[:, 1:],
+        torch.ones(4, 1),
+        0.35,
+        0.002,
+        max_amplification=10.0,
+    )
+    (gradient,) = torch.autograd.grad(loss, scores)
+    amplification = torch.tensor([1.0, 5.5, 10.0, 10.0])
+    expected = amplification[:, None] * torch.tensor([[0.25, 0, -0.25, 0]])
+    torch.testing.assert_close(gradient, expected)
+    torch.testing.assert_close(low_probability_win, torch.tensor(0.5))
 
 
 def test_forward_kl_corrects_an_overlooked_winner():

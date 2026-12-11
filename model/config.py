@@ -34,6 +34,8 @@ class ModelConfig(LayerStacksConfig):
     """Raw score lead at which the challenger correction stops."""
     moe_margin_gain_scale: float = 0.002
     """Loss advantage at which the correction reaches full weight."""
+    moe_margin_max_amplification: float = 1.0
+    """Margin multiplier at or below 1% challenger probability, rising from 1x at 25%."""
     moe11_candidates: Annotated[
         int, tyro.conf.arg(name="moe-candidates", aliases=("--moe11-candidates",))
     ] = 2
@@ -125,6 +127,13 @@ class ModelConfig(LayerStacksConfig):
                 or self.moe_margin_gain_scale <= 0
             ):
                 raise ValueError("MoE margin gain scale must be finite and positive")
+        if (
+            not math.isfinite(self.moe_margin_max_amplification)
+            or self.moe_margin_max_amplification < 1
+        ):
+            raise ValueError(
+                "MoE margin max amplification must be finite and at least one"
+            )
         if self.moe11_candidates not in (2, 4):
             raise ValueError("MOE11 supports two or four candidates")
         if self.moe11_candidates == 4 and self.moe11_exploration:

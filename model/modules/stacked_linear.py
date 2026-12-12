@@ -183,13 +183,20 @@ class FactorizedStackedLinear(StackedLinear):
         count: int,
         quantization: QuantizationManager,
         layer_key: str,
+        *,
+        shared_factorizer: bool = True,
     ):
         super().__init__(in_features, out_features, count, quantization, layer_key)
 
-        self.factorized_linear = nn.Linear(in_features, out_features)
+        # Consume the same initialization RNG so changing the factorizer keeps the
+        # later layers and router identical at a fixed seed.
+        shared = nn.Linear(in_features, out_features)
+        self.factorized_linear = shared if shared_factorizer else None
         self.zero_virtual_weights()
 
     def merged_parameters(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.factorized_linear is None:
+            return super().merged_parameters()
         return (
             self.linear.weight + self.factorized_linear.weight.repeat(self.count, 1),
             self.linear.bias + self.factorized_linear.bias.repeat(self.count),
@@ -197,32 +204,27 @@ class FactorizedStackedLinear(StackedLinear):
 
     @torch.no_grad()
     def zero_virtual_weights(self):
-        self.factorized_linear.weight.zero_()
-        self.factorized_linear.bias.zero_()
+        if self.factorized_linear is not None:
+            self.factorized_linear.weight.zero_()
+            self.factorized_linear.bias.zero_()
 
     @torch.no_grad()
     def at_index(self, index: int) -> nn.Linear:
         layer = super().at_index(index)
 
-        layer.weight.add_(self.factorized_linear.weight)
-        layer.bias.add_(self.factorized_linear.bias)
+        if self.factorized_linear is not None:
+            layer.weight.add_(self.factorized_linear.weight)
+            layer.bias.add_(self.factorized_linear.bias)
 
         return layer
 
     @torch.no_grad()
     def coalesce_weights(self) -> None:
-        for i in range(self.count):
-            begin = i * self.out_features
-            end = (i + 1) * self.out_features
-
-            self.linear.weight[begin:end, :].add_(self.factorized_linear.weight)
-            self.linear.bias[begin:end].add_(self.factorized_linear.bias)
-        ge = self.group_expansion()
-        if ge is not None:
-            self.linear.weight.add_(ge[0])
-            self.linear.bias.add_(ge[1])
-            for fw, fb in zip(self.group_factor_w, self.group_factor_b):
-                fw.zero_()
-                fb.zero_()
-
+        if self.factorized_linear is not None:
+            for i in range(self.count):
+                begin = i * self.out_features
+                end = (i + 1) * self.out_features
+                self.linear.weight[begin:end, :].add_(self.factorized_linear.weight)
+                self.linear.bias[begin:end].add_(self.factorized_linear.bias)
+        self.coalesce_group_factors()
         self.zero_virtual_weights()

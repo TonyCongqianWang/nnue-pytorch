@@ -879,14 +879,72 @@ def test_aggregate_export_histogram_preserves_network_bytes(capsys):
     assert "At quantization bounds: 1 (" in report
 
 
-def test_exhaustive_lut_serialization_and_expert_permutation():
+def test_unfactorized_moe_preserves_initialization_and_non_stack_rates():
+    def setup(extra_args):
+        config = tyro.cli(
+            TrainingConfig,
+            args=[
+                "training.binpack",
+                "--features=Full_Threats+PP_3Wide+K32H3^",
+                "--moe",
+                "--l1=16",
+                "--one-cycle-steps=100",
+                *extra_args,
+            ],
+        ).nnue_config
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(1)
+            nnue = NNUE(config)
+        (optimizer,), _ = nnue.configure_optimizers()
+        rates = {
+            id(param): tuple(group[key] for key in ("initial_lr", "max_lr", "min_lr"))
+            for group in optimizer.param_groups
+            for param in group["params"]
+        }
+        return nnue.model, rates
+
+    control, control_rates = setup(["--lr=0.0004"])
+    variant, variant_rates = setup(
+        [
+            "--lr=0.0008",
+            "--no-ls-shared-factorizer",
+            "--ft-lr-mult=0.5",
+            "--router-lr-mult=0.5",
+        ]
+    )
+    assert control.layer_stacks.l1.factorized_linear is not None
+    assert variant.layer_stacks.l1.factorized_linear is None
+    control_params = dict(control.named_parameters())
+    for name, param in variant.named_parameters():
+        old_param = control_params.pop(name)
+        torch.testing.assert_close(param, old_param, rtol=0, atol=0)
+        multiplier = 2 if name.startswith("layer_stacks.") else 1
+        assert variant_rates[id(param)] == tuple(
+            rate * multiplier for rate in control_rates[id(old_param)]
+        )
+    assert set(control_params) == {
+        "layer_stacks.l1.factorized_linear.weight",
+        "layer_stacks.l1.factorized_linear.bias",
+    }
+    with torch.no_grad():
+        variant.layer_stacks.l1.linear.weight.fill_(100)
+        variant.clip_weights(include_input=False)
+        torch.testing.assert_close(
+            variant.layer_stacks.l1.linear.weight.max(),
+            torch.tensor(variant.quantization.max_hidden_weight[0]),
+        )
+
+
+@pytest.mark.parametrize("shared_factorizer", [True, False])
+def test_exhaustive_lut_serialization_and_expert_permutation(shared_factorizer):
     torch.manual_seed(99)
-    cfg = ModelConfig(L1=16, moe11=True)
+    cfg = ModelConfig(L1=16, moe11=True, ls_shared_factorizer=shared_factorizer)
     model = NNUEModel("K32H3^", cfg)
     with torch.no_grad():
         model.router.bias.copy_(torch.linspace(-0.1, 0.1, EXPERTS))
         model.layer_stacks.output.linear.bias.copy_(torch.linspace(-0.1, 0.1, EXPERTS))
-        model.layer_stacks.l1.factorized_linear.weight.fill_(0.003)
+        if shared_factorizer:
+            model.layer_stacks.l1.factorized_linear.weight.fill_(0.003)
     writer = NNUEWriter(model, description="MOE11")
     restored = NNUEReader(io.BytesIO(writer.buf), "K32H3^", ModelConfig(L1=16)).model
     assert restored.router is None

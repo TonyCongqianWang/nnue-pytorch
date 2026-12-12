@@ -8,6 +8,7 @@ from . import fused_act_quant
 
 if TYPE_CHECKING:
     from .model import NNUEModel
+    from .modules.stacked_linear import StackedLinear
 
 FAKE_QUANTIZE_EPS = 1e-5
 
@@ -17,6 +18,7 @@ class WeightClippingConfig(TypedDict):
     min_weight: float
     max_weight: float
     virtual_params: NotRequired[torch.Tensor]
+    stacked_layer: NotRequired["StackedLinear"]
 
 
 def _safe_convert(value: torch.Tensor, target_dtype: torch.dtype):
@@ -177,14 +179,17 @@ class QuantizationManager:
     def generate_weight_clipping_config(
         self, model: "NNUEModel"
     ) -> list[WeightClippingConfig]:
+        l1 = model.layer_stacks.l1
+        first_layer: WeightClippingConfig = {
+            "params": [l1.linear.weight],
+            "min_weight": -self.max_hidden_weight[0],
+            "max_weight": self.max_hidden_weight[0],
+            "stacked_layer": l1,
+        }
+        if l1.factorized_linear is not None:
+            first_layer["virtual_params"] = l1.factorized_linear.weight
         return [
-            {
-                "params": [model.layer_stacks.l1.linear.weight],
-                "min_weight": -self.max_hidden_weight[0],
-                "max_weight": self.max_hidden_weight[0],
-                "virtual_params": model.layer_stacks.l1.factorized_linear.weight,
-                "stacked_layer": model.layer_stacks.l1,
-            },
+            first_layer,
             {
                 "params": [model.layer_stacks.l2.linear.weight],
                 "min_weight": -self.max_hidden_weight[1],

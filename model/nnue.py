@@ -390,6 +390,8 @@ class NNUE(nn.Module):
         self.optimizer_wrapper = optimizer_config.get_optimizer_wrapper()
 
         LRs = [optimizer_config.lr] * 10
+        ft_lr = optimizer_config.lr * optimizer_config.ft_lr_mult
+        factorizer = self.model.layer_stacks.l1.factorized_linear
 
         ft_wd = optimizer_config.ft_weight_decay
         virtual_ft_wd = optimizer_config.virtual_ft_weight_decay
@@ -402,29 +404,29 @@ class NNUE(nn.Module):
                 "params": _get_parameters(
                     [self.model.input], get_biases=False, get_virtual=False
                 ),
-                "lr": LRs[0],
+                "lr": ft_lr,
                 "weight_decay": ft_wd,
             },
             {
                 "params": _get_parameters(
                     [self.model.input], get_biases=False, get_virtual=True
                 ),
-                "lr": LRs[0],
+                "lr": ft_lr,
                 "weight_decay": virtual_ft_wd,
             },
             {
                 "params": _get_parameters([self.model.input], get_biases=True),
-                "lr": LRs[1],
+                "lr": ft_lr,
                 "weight_decay": 0.0,
             },
             # Dense Layer Stacks
             {
-                "params": [self.model.layer_stacks.l1.factorized_linear.weight],
+                "params": [factorizer.weight] if factorizer is not None else [],
                 "lr": LRs[2],
                 "weight_decay": factorized_wd,
             },
             {
-                "params": [self.model.layer_stacks.l1.factorized_linear.bias],
+                "params": [factorizer.bias] if factorizer is not None else [],
                 "lr": LRs[3],
                 "weight_decay": 0.0,
             },
@@ -473,7 +475,7 @@ class NNUE(nn.Module):
             train_params.append(
                 {
                     "params": list(self.model.router.parameters()),
-                    "lr": LRs[0],
+                    "lr": optimizer_config.lr * optimizer_config.router_lr_mult,
                     "weight_decay": 0.0,
                 }
             )
@@ -493,14 +495,14 @@ class NNUE(nn.Module):
             train_params.append(
                 {
                     "params": [p for p in rows if id(p) in bucketed],
-                    "lr": LRs[0] * bucket_mult,
+                    "lr": ft_lr * bucket_mult,
                     "weight_decay": ft_wd,
                 }
             )
             train_params.append(
                 {
                     "params": [p for p in rows if id(p) in threats],
-                    "lr": LRs[0] * threat_mult,
+                    "lr": ft_lr * threat_mult,
                     "weight_decay": ft_wd,
                 }
             )

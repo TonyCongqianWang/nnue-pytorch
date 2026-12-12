@@ -13,6 +13,8 @@ class LayerStacksConfig:
     """Size of second hidden layer."""
     L3: Annotated[int, tyro.conf.arg(name="l3")] = 32
     """Size of third hidden layer."""
+    ls_shared_factorizer: bool = True
+    """Add a trainable shared weight and bias to the first layer of every stack."""
     ls_factors: Annotated[str, tyro.conf.arg(name="ls-factors")] = (
         "piececount+queen:pawnhalf:manyoffi"
     )

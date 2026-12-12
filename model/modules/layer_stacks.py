@@ -61,7 +61,12 @@ class LayerStacks(nn.Module):
         # This is by design. The weights in the further layers should be
         # able to diverge a lot.
         self.l1 = FactorizedStackedLinear(
-            2 * self.L1 // 2, self.L2, raw_count, quantization, "ls_l1"
+            2 * self.L1 // 2,
+            self.L2,
+            raw_count,
+            quantization,
+            "ls_l1",
+            shared_factorizer=config.ls_shared_factorizer,
         )
         self.l2 = StackedLinear(self.L2 * 2, self.L3, raw_count, quantization, "ls_l2")
 

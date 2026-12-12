@@ -34,6 +34,12 @@ class OptimizerConfig(RangerLiteConfig, ScheduleFreeConfig, AdamWConfig):
     lr: float = 4.0e-4
     """Initial learning rate."""
 
+    ft_lr_mult: float = 1.0
+    """Global multiplier for all feature transformer groups, including bias and virtual rows."""
+
+    router_lr_mult: float = 1.0
+    """Learning-rate multiplier for the learned router."""
+
     ft_bucket_lr_mult: float = 0.25
     """Learning-rate multiplier for the bucketed rows of factorized feature transformer inputs
     (e.g. K32H3's king-bucket rows); their shared virtual rows keep the FT rate."""

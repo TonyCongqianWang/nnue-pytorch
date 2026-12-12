@@ -158,7 +158,7 @@ def test_challenger_margin_corrects_only_the_missed_winner():
         ],
         requires_grad=True,
     )
-    loss, clear_miss, _ = challenger_margin_loss(
+    loss, clear_miss, _, _ = challenger_margin_loss(
         scores,
         scores.softmax(1),
         costs[:, :1],
@@ -179,7 +179,7 @@ def test_challenger_margin_corrects_only_the_missed_winner():
 
 
 def test_challenger_margin_amplifies_only_the_low_probability_winner():
-    winner_mass = torch.tensor([0.25, 0.13, 0.01, 0.001])
+    winner_mass = torch.tensor([0.25, 0.05, 0.01, 0.0009])
     excluded_mass = torch.full((4,), 0.03)
     probabilities = torch.stack(
         (
@@ -193,7 +193,7 @@ def test_challenger_margin_amplifies_only_the_low_probability_winner():
     scores = (0.75 * probabilities.log()).requires_grad_()
     costs = torch.tensor([[0.004, 0.007, 0.001, 0.005]]).expand(4, -1)
 
-    loss, _, low_probability_win = challenger_margin_loss(
+    loss, _, _, histogram = challenger_margin_loss(
         scores,
         (scores / 0.75).softmax(1),
         costs[:, :1],
@@ -201,13 +201,18 @@ def test_challenger_margin_amplifies_only_the_low_probability_winner():
         torch.ones(4, 1),
         0.35,
         0.002,
-        max_amplification=10.0,
+        max_amplification=100.0,
+        probability_scale=0.014,
+        record_probability_histogram=True,
     )
     (gradient,) = torch.autograd.grad(loss, scores)
-    amplification = torch.tensor([1.0, 5.5, 10.0, 10.0])
+    amplification = torch.tensor([1.31, 8.20, 66.55, 99.59])
     expected = amplification[:, None] * torch.tensor([[0.25, 0, -0.25, 0]])
-    torch.testing.assert_close(gradient, expected)
-    torch.testing.assert_close(low_probability_win, torch.tensor(0.5))
+    torch.testing.assert_close(gradient, expected, atol=0.004, rtol=0)
+    torch.testing.assert_close(histogram[0].sum(), torch.tensor(4.0))
+    torch.testing.assert_close(histogram[0, 0], torch.tensor(1.0))
+    torch.testing.assert_close(histogram[1, 0], torch.tensor(0.003))
+    torch.testing.assert_close(histogram[2, 0], 4 * gradient[3, 0])
 
 
 def test_forward_kl_corrects_an_overlooked_winner():

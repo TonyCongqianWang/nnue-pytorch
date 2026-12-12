@@ -565,7 +565,9 @@ class SimpleTrainer:
                 num_val_batches += 1
                 if routing is not None:
                     routing.observe_validation(
-                        outputs["routing_traffic"], outputs["routing_gap_loss"]
+                        outputs["routing_traffic"],
+                        outputs["routing_gap_loss"],
+                        outputs.get("margin_probability_histogram"),
                     )
                 for key, value in outputs.get("routing", {}).items():
                     route_sums[key] = route_sums.get(key, 0) + value

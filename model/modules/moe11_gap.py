@@ -6,6 +6,7 @@ import torch.distributed as dist
 GAP_EDGES = (-1.0, -0.25, 0.0, 0.25, 0.75, 1.5, 3.0)
 GAP_BINS = len(GAP_EDGES) + 1
 GAP_STAT_COUNT = 5
+MARGIN_PROBABILITY_EDGES = (0.001, 0.01, 0.05, 0.25)
 REPLAY_TEMPERATURES = (0.75, 1.0, 1.25)
 
 
@@ -27,6 +28,28 @@ def gap_loss_histogram(scores, gain, weights):
         bins.reshape(1, -1).expand(GAP_STAT_COUNT, -1),
         values.reshape(GAP_STAT_COUNT, -1),
     )
+
+
+@torch.no_grad()
+def margin_probability_histogram(probability, gain, gradient, weights):
+    probability = probability.float().flatten()
+    gain, gradient, weights = (
+        value.float().flatten() for value in (gain, gradient, weights)
+    )
+    valid = (
+        torch.isfinite(probability)
+        & torch.isfinite(gain)
+        & torch.isfinite(gradient)
+        & torch.isfinite(weights)
+    )
+    bins = torch.bucketize(
+        probability, probability.new_tensor(MARGIN_PROBABILITY_EDGES), right=True
+    )
+    values = torch.stack((gain > 0, gain * weights, gradient * weights))
+    values = torch.where(valid, values, 0)
+    return values.new_zeros(
+        (values.shape[0], len(MARGIN_PROBABILITY_EDGES) + 1)
+    ).scatter_add_(1, bins.expand_as(values), values)
 
 
 @torch.no_grad()

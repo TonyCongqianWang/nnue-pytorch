@@ -35,7 +35,9 @@ class ModelConfig(LayerStacksConfig):
     moe_margin_gain_scale: float = 0.002
     """Loss advantage at which the correction reaches full weight."""
     moe_margin_max_amplification: float = 1.0
-    """Margin multiplier at or below 1% challenger probability, rising from 1x at 25%."""
+    """Maximum margin multiplier as challenger probability approaches zero."""
+    moe_margin_probability_scale: float = 0.014
+    """Challenger probability where the extra margin multiplier is half its maximum."""
     moe11_candidates: Annotated[
         int, tyro.conf.arg(name="moe-candidates", aliases=("--moe11-candidates",))
     ] = 2
@@ -134,6 +136,8 @@ class ModelConfig(LayerStacksConfig):
             raise ValueError(
                 "MoE margin max amplification must be finite and at least one"
             )
+        if not 0 < self.moe_margin_probability_scale <= 1:
+            raise ValueError("MoE margin probability scale must be in (0, 1]")
         if self.moe11_candidates not in (2, 4):
             raise ValueError("MOE11 supports two or four candidates")
         if self.moe11_candidates == 4 and self.moe11_exploration:

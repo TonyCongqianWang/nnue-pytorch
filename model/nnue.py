@@ -7,7 +7,11 @@ from .config import NNUEConfig
 from .lambda_utils import LambdaController
 from .model import CandidatePredictions, NNUEModel
 from .modules.moe11 import EXPERTS, replace_last_with_uniform_probe, router_z_loss
-from .modules.moe11_gap import gap_loss_histogram, temperature_gradient_agreement
+from .modules.moe11_gap import (
+    gap_loss_histogram,
+    margin_probability_histogram,
+    temperature_gradient_agreement,
+)
 
 
 def _get_parameters(
@@ -138,6 +142,9 @@ def challenger_margin_loss(
     margin,
     gain_scale,
     max_amplification=1.0,
+    probability_scale=0.014,
+    *,
+    record_probability_histogram=False,
 ):
     winner_cost, winner_id = challenger_cost.detach().min(dim=1, keepdim=True)
     gain = (primary_cost.detach() - winner_cost).clamp_min(0)
@@ -147,17 +154,26 @@ def challenger_margin_loss(
     quadratic = shortfall.clamp_max(margin)
     hinge = shortfall - quadratic + quadratic.square() / (2 * margin)
     winner_probability = probabilities.detach()[:, 1:].gather(1, winner_id)
-    probability_ramp = ((0.25 - winner_probability) / (0.25 - 0.01)).clamp(0, 1)
-    amplification = 1 + (max_amplification - 1) * probability_ramp
-    loss = weighted_mean(
-        (gain / gain_scale).clamp_max(1) * amplification * hinge, weights
+    amplification = 1 + (max_amplification - 1) / (
+        1 + (winner_probability / probability_scale).square()
     )
+    gain_multiplier = (gain / gain_scale).clamp_max(1) * amplification
+    loss = weighted_mean(gain_multiplier * hinge, weights)
     clear_win = gain >= gain_scale
     clear_miss = weighted_mean((clear_win & (lead.detach() <= 0)).float(), weights)
     low_probability_win = weighted_mean(
         (clear_win & (winner_probability <= 0.05)).float(), weights
     )
-    return loss, clear_miss, low_probability_win
+    histogram = None
+    if record_probability_histogram:
+        # Absolute gradient on either member of the pair, before batch normalization.
+        histogram = margin_probability_histogram(
+            winner_probability,
+            gain,
+            gain_multiplier * (quadratic.detach() / margin),
+            weights,
+        )
+    return loss, clear_miss, low_probability_win, histogram
 
 
 def calculate_moe11_losses(
@@ -181,6 +197,7 @@ def calculate_moe11_losses(
     margin=0.35,
     margin_gain_scale=0.002,
     margin_max_amplification=1.0,
+    margin_probability_scale=0.014,
 ):
     target, weights = sf_loss_targets(
         score.float(), outcome.float(), loss_params, actual_lambda
@@ -291,7 +308,7 @@ def calculate_moe11_losses(
                 gain.clamp_min(0), weights
             )
     if margin_weight:
-        correction, clear_miss, low_probability_win = challenger_margin_loss(
+        correction, clear_miss, low_probability_win, histogram = challenger_margin_loss(
             candidate_scores,
             probabilities,
             primary_cost,
@@ -300,10 +317,14 @@ def calculate_moe11_losses(
             margin,
             margin_gain_scale,
             margin_max_amplification,
+            margin_probability_scale,
+            record_probability_histogram=validation_primary is not None,
         )
         metrics["weighted_margin_loss"] = margin_weight * correction
         metrics["margin_clear_miss_rate"] = clear_miss
         metrics["margin_low_probability_win_rate"] = low_probability_win
+        if histogram is not None:
+            metrics["margin_probability_histogram"] = histogram
     return main, route, metrics
 
 
@@ -684,7 +705,7 @@ class NNUE(nn.Module):
         )
         components = [route_grads, z_grads]
         if mc.moe_margin_weight:
-            correction, _, _ = challenger_margin_loss(
+            correction, _, _, _ = challenger_margin_loss(
                 candidate_scores,
                 probabilities,
                 costs[:, :1],
@@ -693,6 +714,7 @@ class NNUE(nn.Module):
                 mc.moe_margin,
                 mc.moe_margin_gain_scale,
                 mc.moe_margin_max_amplification,
+                mc.moe_margin_probability_scale,
             )
             components.append(
                 torch.autograd.grad(mc.moe_margin_weight * correction, parameters)
@@ -723,6 +745,9 @@ class NNUE(nn.Module):
                 metrics.pop("expert_regret"),
             )
             outputs["routing_gap_loss"] = metrics.pop("gap_loss")
+            outputs["margin_probability_histogram"] = metrics.pop(
+                "margin_probability_histogram", None
+            )
         if metrics and self._check_routing_sample:
             self._check_routing_sample = False
             metrics.update(self.routing_sample_metrics(batch, global_step))
@@ -929,6 +954,7 @@ class NNUE(nn.Module):
                 margin=mc.moe_margin,
                 margin_gain_scale=mc.moe_margin_gain_scale,
                 margin_max_amplification=mc.moe_margin_max_amplification,
+                margin_probability_scale=mc.moe_margin_probability_scale,
             )
             metrics["controller_forced"] = prediction.route.forced.float().mean()
             metrics["dispatch_export_disagreement"] = (

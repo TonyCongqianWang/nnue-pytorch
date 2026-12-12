@@ -12,6 +12,7 @@ from model.modules.moe11_gap import (
     GAP_BINS,
     GAP_EDGES,
     GAP_STAT_COUNT,
+    MARGIN_PROBABILITY_EDGES,
     REPLAY_TEMPERATURES,
 )
 from model.utils.moe11_profile import routing_profile
@@ -138,12 +139,18 @@ class RoutingDiagnostics:
         dtype = torch.float32 if counts.device.type == "mps" else torch.float64
         self.regret = counts.new_zeros((2, counts.numel()), dtype=dtype)
         self.val_gap_loss = self.new_gap_loss()
+        self.val_margin_histogram = None
 
-    def observe_validation(self, traffic, gap_loss):
+    def observe_validation(self, traffic, gap_loss, margin_histogram=None):
         counts, regret = traffic
         self.counts += counts
         self.regret += regret
         self.val_gap_loss += gap_loss
+        if margin_histogram is not None:
+            if self.val_margin_histogram is None:
+                self.val_margin_histogram = margin_histogram.to(self.val_gap_loss.dtype)
+            else:
+                self.val_margin_histogram += margin_histogram
 
     def end_validation(self, epoch, step, scope, metrics):
         train_gap_loss = self.train_gap_loss
@@ -153,6 +160,8 @@ class RoutingDiagnostics:
             dist.all_reduce(self.regret)
             dist.all_reduce(train_gap_loss)
             dist.all_reduce(self.val_gap_loss)
+            if self.val_margin_histogram is not None:
+                dist.all_reduce(self.val_margin_histogram)
         repeated_step = self.latest is not None and self.latest[0] == step
         self.latest = (step, scope, self.counts, self.regret)
         if self.rank != 0:
@@ -254,6 +263,24 @@ class RoutingDiagnostics:
                 f"val_clear_win_at_or_below_5pct_mass={metrics['margin_low_probability_win_rate']:.2%}",
                 flush=True,
             )
+        if self.val_margin_histogram is not None:
+            wins, gains, gradients = self.val_margin_histogram.cpu().tolist()
+            total_gain = sum(gains)
+            total_gradient = sum(gradients)
+            edges = (0.0, *MARGIN_PROBABILITY_EDGES, 1.0)
+            print("[MoE margin] Validation by best challenger probability", flush=True)
+            print(
+                f"{'Probability':>14} {'Wins':>12} {'Gain share':>11} {'Score grad share':>18}"
+            )
+            for low, high, count, gain, gradient in zip(
+                edges[:-1], edges[1:], wins, gains, gradients
+            ):
+                interval = f"{low:.1%}–{high:.1%}"
+                gain_share = gain / total_gain if total_gain else 0
+                grad_share = gradient / total_gradient if total_gradient else 0
+                print(
+                    f"{interval:>14} {int(count):>12,} {gain_share:>11.1%} {grad_share:>18.1%}"
+                )
         if "margin_grad_norm" in self.train_metrics:
             print(
                 f"[MoE margin gradients] weighted_base={self.train_metrics['base_routing_grad_norm']:.5g} "

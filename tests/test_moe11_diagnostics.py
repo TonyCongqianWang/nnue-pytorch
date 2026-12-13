@@ -66,10 +66,12 @@ def test_validation_regret_and_final_summary(tmp_path, monkeypatch, capsys):
         ]
     )
     outputs = nnue.val_step(batch, 1, 10)
-    for step, increment in ((10, 2), (20, 7), (20, 0)):
+    for step, increment, offset in ((10, 2, 1.0), (20, 7, 2.0), (20, 0, 3.0)):
         # A replacement validation of the same step retains the interval counts.
         if increment:
             router.primary_counts[3] += increment
+        router.bias.fill_(0.25)
+        router.bias[3] += offset
         diagnostics.start_validation()
         diagnostics.observe_validation(
             outputs["routing_traffic"], outputs["routing_gap_loss"]
@@ -84,6 +86,23 @@ def test_validation_regret_and_final_summary(tmp_path, monkeypatch, capsys):
     assert [row["step"] for row in history] == ["10", "20"]
     assert all(row["train_last_router_grad_norm"] == "0.003" for row in history)
     assert [int(row["train_window_positions"]) for row in history] == [2, 7]
+    settings_path = tmp_path / "routing-settings.json"
+    settings = json.loads(settings_path.read_text())
+    bias_history = settings["validation_bias_history"]
+    assert [entry["step"] for entry in bias_history] == [10, 20]
+    assert all(
+        entry["epoch"] == 2 and entry["scope"] == "scheduled" for entry in bias_history
+    )
+    assert [entry["experts"][3]["persistent_bias"] for entry in bias_history] == [
+        1.0 - 1.0 / 64,
+        3.0 - 3.0 / 64,
+    ]
+    experts = bias_history[-1]["experts"]
+    assert [row["expert_id"] for row in experts] == list(range(64))
+    assert [row["val_primary_count"] for row in experts] == expected.sum(dim=0).tolist()
+    assert experts[3]["recent_train_primary_count"] == 7
+    diagnostics.write_settings({"dispatch": "batch"})
+    assert json.loads(settings_path.read_text()) == settings
     diagnostics.finish(2, 20)
     summary = capsys.readouterr().out
     assert "[MOE11 final routing] epoch=2 step=20 scope=scheduled n=19" in summary

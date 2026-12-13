@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from model.modules.moe11 import center
 from model.modules.moe11_gap import (
     GAP_BINS,
     GAP_EDGES,
@@ -123,14 +124,61 @@ class RoutingDiagnostics:
         dtype = torch.float32 if counts.device.type == "mps" else torch.float64
         return counts.new_zeros((GAP_STAT_COUNT, GAP_BINS), dtype=dtype)
 
+    @property
+    def settings_path(self):
+        return self.directory / "routing-settings.json"
+
+    def _read_settings(self):
+        if not self.settings_path.exists():
+            return {}
+        with self.settings_path.open() as f:
+            return json.load(f)
+
+    def _write_settings(self, settings):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        pending = self.settings_path.with_suffix(".tmp")
+        with pending.open("w") as f:
+            json.dump(settings, f, indent=2, sort_keys=True)
+        pending.replace(self.settings_path)
+
     def write_settings(self, settings):
         if self.rank == 0:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            path = self.directory / "routing-settings.json"
-            pending = path.with_suffix(".tmp")
-            with pending.open("w") as f:
-                json.dump(settings, f, indent=2, sort_keys=True)
-            pending.replace(path)
+            history = self._read_settings().get("validation_bias_history")
+            if history is not None:
+                settings = {**settings, "validation_bias_history": history}
+            self._write_settings(settings)
+
+    def _record_validation_bias(self, epoch, step, scope, primary, recent):
+        settings = self._read_settings()
+        # As in the CSV history, a retried validation replaces the same step
+        # and discards any entries beyond the retry point.
+        history = [
+            entry
+            for entry in settings.get("validation_bias_history", ())
+            if entry["step"] < step
+        ]
+        # Validation dispatch centers the persistent bias and applies it directly.
+        biases = center(self.router.bias.detach()).tolist()
+        history.append(
+            {
+                "epoch": epoch,
+                "step": step,
+                "scope": scope,
+                "experts": [
+                    {
+                        "expert_id": expert,
+                        "persistent_bias": bias,
+                        "val_primary_count": val_count,
+                        "recent_train_primary_count": train_count,
+                    }
+                    for expert, (bias, val_count, train_count) in enumerate(
+                        zip(biases, primary, recent, strict=True)
+                    )
+                ],
+            }
+        )
+        settings["validation_bias_history"] = history
+        self._write_settings(settings)
 
     def start_validation(self):
         # Rows store game and search-tree primary counts, then probe counts.
@@ -400,6 +448,7 @@ class RoutingDiagnostics:
             **{f"train_last_{k}": v for k, v in self.train_metrics.items()},
         }
         self._record_history(row)
+        self._record_validation_bias(epoch, step, scope, primary, recent)
 
     def _record_history(self, row):
         self.directory.mkdir(parents=True, exist_ok=True)

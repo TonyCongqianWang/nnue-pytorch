@@ -160,7 +160,7 @@ def main():
 
     if target_is_nnue and hasattr(nnue.model.layer_stacks, "potential"):
         raise ValueError(
-            "Use export_potential.py to export potential heads with their calibration."
+            "Use export_potential.py to export potential heads."
         )
 
     # Guarantee weights are clipped within valid range before export or optimization

@@ -216,6 +216,7 @@ class SimpleTrainer:
                 layer_stack_indices,
                 self.model.config.use_fake_act_quantization and quantize,
                 self.model.config.use_fake_weight_quantization and quantize,
+                return_potential=self.model.config.potential_heads,
             )
             loss = _unwrap_module(self.model).compute_loss_with_scorenet(
                 scorenet, batch, self.global_step

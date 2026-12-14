@@ -50,6 +50,12 @@ class NNUEModel(nn.Module):
         Clips the weights of the model based on the min/max values allowed
         by the quantization scheme.
         """
+        if hasattr(self.layer_stacks, "potential"):
+            weight_bound = self.quantization.max_hidden_weight[-1]
+            self.layer_stacks.potential.linear.weight.clamp_(
+                -weight_bound, weight_bound
+            )
+            return
         if include_input:
             self.input.clip_weights(self.quantization)
 
@@ -122,6 +128,7 @@ class NNUEModel(nn.Module):
         layer_stack_indices: torch.Tensor,
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
+        return_potential: bool = False,
     ):
         layer_stack_indices = self.layer_stacks.stack_remap[layer_stack_indices]
 
@@ -134,7 +141,11 @@ class NNUEModel(nn.Module):
             fake_quantize_weights,
         )
         x = self.layer_stacks(
-            l0_, layer_stack_indices, fake_quantize_acts, fake_quantize_weights
+            l0_,
+            layer_stack_indices,
+            fake_quantize_acts,
+            fake_quantize_weights,
+            return_potential,
         )
 
         return x

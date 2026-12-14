@@ -132,6 +132,9 @@ def main():
         checkpoint = torch.load(
             args.source, map_location=torch.device("cpu"), weights_only=False
         )
+        nnue_config.potential_heads = (
+            "model.layer_stacks.potential.linear.weight" in checkpoint["state_dict"]
+        )
         M.use_checkpoint_stack_table(nnue_config, checkpoint)
         nnue = M.NNUE(config=nnue_config)
         nnue.load_state_dict(checkpoint["state_dict"])
@@ -154,6 +157,11 @@ def main():
                 model_description = reader.description
     else:
         raise ValueError("Invalid network input format.")
+
+    if target_is_nnue and hasattr(nnue.model.layer_stacks, "potential"):
+        raise ValueError(
+            "Use export_potential.py to export potential heads with their calibration."
+        )
 
     # Guarantee weights are clipped within valid range before export or optimization
     nnue.model.clip_weights(include_input=True)

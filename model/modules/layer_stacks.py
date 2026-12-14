@@ -83,12 +83,21 @@ class LayerStacks(nn.Module):
         self.register_buffer("stack_remap", stored[remap], persistent=False)
         self.register_buffer("stack_fallback", remap.clone())
 
+    @torch.no_grad()
+    def add_potential_heads(self) -> None:
+        self.potential = StackedLinear(
+            self.output.in_features, 2, self.count, self.quantization, "ls_output"
+        )
+        self.potential.linear.weight.zero_()
+        self.potential.linear.bias.zero_()
+
     def forward(
         self,
         x: torch.Tensor,
         ls_indices: torch.Tensor,
         fake_quantize_acts: bool = True,
         fake_quantize_weights: bool = True,
+        return_potential: bool = False,
     ):
         l1c_ = self.l1(x, ls_indices, fake_quantize_weights)
 
@@ -137,6 +146,11 @@ class LayerStacks(nn.Module):
         assert l3x_.shape[1] == 1, (
             f"Expected output shape (batch_size, 1), got {l3x_.shape}"
         )
+        if return_potential:
+            residuals = self.potential(
+                l3_input.detach(), ls_indices, fake_quantize_weights
+            )
+            return l3x_.detach(), residuals
         return l3x_
 
     @staticmethod

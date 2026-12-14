@@ -47,7 +47,9 @@ def remap_tablebase_score(
     return torch.where(is_mate, remapped_score, score)
 
 
-def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
+def calculate_sf_loss(
+    scorenet, score, outcome, loss_params, actual_lambda, expectiles=None
+):
     score = remap_tablebase_score(
         score,
         base=loss_params.tb_remap_base,
@@ -73,13 +75,17 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
 
     # use a MSE-like loss function
     loss = torch.pow(torch.abs(pt - qf), loss_params.pow_exp)
-    if loss_params.qp_asymmetry != 0.0:
+    if expectiles is not None:
+        loss = loss * torch.where(qf > pt, 1.0 - expectiles, expectiles)
+    elif loss_params.qp_asymmetry != 0.0:
         loss = loss * ((qf > pt) * loss_params.qp_asymmetry + 1)
 
     weights = 1 + (2.0**loss_params.w1 - 1) * torch.pow(
         (pf - 0.5) ** 2 * pf * (1 - pf), loss_params.w2
     )
-    loss = (loss * weights).sum() / weights.sum()
+    if expectiles is None:
+        return (loss * weights).sum() / weights.sum()
+    loss = (loss * weights).sum(dim=0).mean() / weights.sum()
 
     return loss
 
@@ -99,6 +105,8 @@ class NNUE(nn.Module):
             config.model_config,
         )
         self.config = config
+        if config.potential_heads:
+            self.enable_potential_heads()
         self.max_epoch = max_epoch
         self.num_batches_per_epoch = num_batches_per_epoch
         self.param_index = param_index
@@ -132,10 +140,33 @@ class NNUE(nn.Module):
         """Fuse the loss pointwise chain into compiled kernels."""
         self._sf_loss_fn = torch.compile(calculate_sf_loss)
 
+    def enable_potential_heads(self) -> None:
+        self.model.requires_grad_(False)
+        if not hasattr(self.model.layer_stacks, "potential"):
+            self.model.layer_stacks.add_potential_heads()
+        self.model.layer_stacks.potential.requires_grad_(True)
+
     # --- setup optimizers and training hooks ---
     def configure_optimizers(self):
         optimizer_config = self.config.optimizer_config
         self.optimizer_wrapper = optimizer_config.get_optimizer_wrapper()
+
+        if self.config.potential_heads:
+            linear = self.model.layer_stacks.potential.linear
+            return self.optimizer_wrapper.configure_optimizers(
+                [
+                    {
+                        "params": [linear.weight],
+                        "lr": optimizer_config.lr,
+                        "weight_decay": optimizer_config.dense_weight_decay,
+                    },
+                    {
+                        "params": [linear.bias],
+                        "lr": optimizer_config.lr,
+                        "weight_decay": 0.0,
+                    },
+                ]
+            )
 
         LRs = [optimizer_config.lr] * 10
 
@@ -466,11 +497,15 @@ class NNUE(nn.Module):
             layer_stack_indices,
             self.config.use_fake_act_quantization and quantize,
             self.config.use_fake_weight_quantization and quantize,
+            return_potential=self.config.potential_heads,
         )
         return self.compute_loss_with_scorenet(scorenet, batch, current_step)
 
     def compute_loss_with_scorenet(
-        self, scorenet: Tensor, batch: tuple[Tensor, ...], current_step: int
+        self,
+        scorenet: Tensor | tuple[Tensor, Tensor],
+        batch: tuple[Tensor, ...],
+        current_step: int,
     ):
         (
             _us,
@@ -482,7 +517,11 @@ class NNUE(nn.Module):
             *_rest,
         ) = batch
 
-        scorenet = scorenet * self.model.quantization.nnue2score
+        residuals = None
+        if self.config.potential_heads:
+            scorenet, residuals = scorenet
+        score_scale = self.model.quantization.nnue2score
+        scorenet = scorenet * score_scale
 
         actual_lambda = self.lambda_scheduler(
             loss_params=self.config.loss_params,
@@ -501,6 +540,16 @@ class NNUE(nn.Module):
             )
 
         self.current_lambda = actual_lambda.detach()
+
+        if residuals is not None:
+            return self._sf_loss_fn(
+                scorenet + residuals * score_scale,
+                score,
+                outcome,
+                self.config.loss_params,
+                actual_lambda,
+                scorenet.new_tensor([0.9, 0.1]),
+            )
 
         sf_loss = self._sf_loss_fn(
             scorenet, score, outcome, self.config.loss_params, actual_lambda

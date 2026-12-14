@@ -122,6 +122,9 @@ class LossParams:
 
 @dataclass(kw_only=True)
 class NNUEConfig(FeatureConfig):
+    potential_heads: bool = False
+    """Fit the upper and lower residual heads on a frozen NNUE model."""
+
     use_fake_act_quantization: bool = True
     """Whether to use fake quantization with STE for activations during training."""
     use_fake_weight_quantization: bool = True

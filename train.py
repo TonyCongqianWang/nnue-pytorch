@@ -216,6 +216,24 @@ def main():
         args.process_group_backend, device_type=accelerator
     )
 
+    if args.nnue_config.potential_heads:
+        if not (args.resume_from_model or args.resume_from_checkpoint):
+            raise ValueError(
+                "Potential heads require a trained model or their own checkpoint."
+            )
+        if args.swa_start_epoch >= 0:
+            raise ValueError(
+                "SWA is incompatible with the frozen-base potential stage."
+            )
+        if not (
+            args.nnue_config.use_fake_act_quantization
+            and args.nnue_config.use_fake_weight_quantization
+            and args.nnue_config.fake_quant_warmup_steps == 0
+        ):
+            raise ValueError(
+                "Potential heads require fake quantization from the first step."
+            )
+
     # temporarily default to using only device 0 if user didn't specify --gpus
     # doing this so that batch size is consistent since if we rely on "auto" behavior
     # we don't know at this point in the code what the world size is.
@@ -290,6 +308,8 @@ def main():
         nnue.num_batches_per_epoch = args.num_batches_per_epoch
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index
+        if args.nnue_config.potential_heads:
+            nnue.enable_potential_heads()
 
     input_feature_name = nnue.model.input_feature_name
     ls_keys = nnue.model.ls_keys

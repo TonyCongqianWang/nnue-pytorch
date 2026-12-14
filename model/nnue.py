@@ -5,6 +5,7 @@ from torchmetrics import MeanMetric, MetricCollection
 from .config import NNUEConfig
 from .lambda_utils import LambdaController
 from .model import NNUEModel
+from .potential import PotentialStats, conditional_penalty
 
 
 def _get_parameters(
@@ -145,6 +146,8 @@ class NNUE(nn.Module):
         if not hasattr(self.model.layer_stacks, "potential"):
             self.model.layer_stacks.add_potential_heads()
         self.model.layer_stacks.potential.requires_grad_(True)
+        self.model.layer_stacks.potential_baseline.requires_grad_(True)
+        self.potential_stats = None
 
     # --- setup optimizers and training hooks ---
     def configure_optimizers(self):
@@ -159,6 +162,12 @@ class NNUE(nn.Module):
                         "params": [linear.weight],
                         "lr": optimizer_config.lr,
                         "weight_decay": optimizer_config.dense_weight_decay,
+                    },
+                    {
+                        "params": [self.model.layer_stacks.potential_baseline.weight],
+                        "lr": optimizer_config.lr
+                        * self.config.potential_baseline_lr_mult,
+                        "weight_decay": 0.0,
                     },
                     {
                         "params": [linear.bias],
@@ -377,9 +386,16 @@ class NNUE(nn.Module):
 
     def on_validation_epoch_start(self):
         self.optimizer_wrapper.on_validation_epoch_start(self)
+        if self.config.potential_heads:
+            self.potential_stats = PotentialStats(
+                self.model.layer_stacks.potential.linear.weight.device
+            )
 
     def on_validation_epoch_end(self):
         self.loss_metrics["val_loss_epoch"].reset()
+        if self.config.potential_heads and self.potential_stats is not None:
+            stats, self.potential_stats = self.potential_stats, None
+            return stats.summarize()
 
     def on_save_checkpoint(self, checkpoint):
         self.optimizer_wrapper.on_save_checkpoint(self, checkpoint)
@@ -503,7 +519,7 @@ class NNUE(nn.Module):
 
     def compute_loss_with_scorenet(
         self,
-        scorenet: Tensor | tuple[Tensor, Tensor],
+        scorenet: Tensor | tuple[Tensor, Tensor, Tensor],
         batch: tuple[Tensor, ...],
         current_step: int,
     ):
@@ -519,7 +535,7 @@ class NNUE(nn.Module):
 
         residuals = None
         if self.config.potential_heads:
-            scorenet, residuals = scorenet
+            scorenet, baseline, residuals = scorenet
         score_scale = self.model.quantization.nnue2score
         scorenet = scorenet * score_scale
 
@@ -542,13 +558,28 @@ class NNUE(nn.Module):
         self.current_lambda = actual_lambda.detach()
 
         if residuals is not None:
-            return self._sf_loss_fn(
-                scorenet + residuals * score_scale,
+            # H fits the targets independently. P cannot change that fit.
+            base = scorenet + baseline * score_scale
+            args = (
                 score,
                 outcome,
                 self.config.loss_params,
                 actual_lambda,
                 scorenet.new_tensor([0.9, 0.1]),
+            )
+            baseline_loss = self._sf_loss_fn(base, *args)
+            combined_loss = self._sf_loss_fn(
+                base.detach() + residuals * score_scale, *args
+            )
+            penalty = conditional_penalty(scorenet, residuals)
+            if not self.training and self.potential_stats is not None:
+                self.potential_stats.update(
+                    scorenet, baseline * score_scale, residuals * score_scale
+                )
+            return (
+                baseline_loss
+                + combined_loss
+                + self.config.potential_mean_penalty * penalty
             )
 
         sf_loss = self._sf_loss_fn(

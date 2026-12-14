@@ -466,7 +466,10 @@ class SimpleTrainer:
         )
 
         if hasattr(self.model, "on_validation_epoch_end"):
-            self.model.on_validation_epoch_end()
+            extra = self.model.on_validation_epoch_end()
+            if extra:
+                self.callback_metrics.update(extra)
+                self._log_metrics(extra, step=self.global_step)
         self._call_callbacks("on_validation_epoch_end", self)
         self._call_callbacks("on_validation_end", self)
 

@@ -3,6 +3,7 @@ from collections.abc import Generator
 import torch
 from torch import nn
 
+from ..potential import PotentialBaseline
 from ..quantize import QuantizationManager
 from .config import LayerStacksConfig
 from .stack_table import table_from_str
@@ -85,6 +86,7 @@ class LayerStacks(nn.Module):
 
     @torch.no_grad()
     def add_potential_heads(self) -> None:
+        self.potential_baseline = PotentialBaseline(self.quantization.nnue2score)
         self.potential = StackedLinear(
             self.output.in_features, 2, self.count, self.quantization, "ls_output"
         )
@@ -150,7 +152,7 @@ class LayerStacks(nn.Module):
             residuals = self.potential(
                 l3_input.detach(), ls_indices, fake_quantize_weights
             )
-            return l3x_.detach(), residuals
+            return l3x_.detach(), self.potential_baseline(l3x_), residuals
         return l3x_
 
     @staticmethod

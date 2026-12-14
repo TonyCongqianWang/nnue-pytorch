@@ -125,6 +125,11 @@ class NNUEConfig(FeatureConfig):
     potential_heads: bool = False
     """Fit the upper and lower residual heads on a frozen NNUE model."""
 
+    potential_mean_penalty: float = 0.01
+    """Weight of the batch conditional mean penalty on P (trainer NNUE units)."""
+    potential_baseline_lr_mult: float = 10.0
+    """Learning rate multiplier for the twelve shared baseline coefficients."""
+
     use_fake_act_quantization: bool = True
     """Whether to use fake quantization with STE for activations during training."""
     use_fake_weight_quantization: bool = True

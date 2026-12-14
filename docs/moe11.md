@@ -19,13 +19,10 @@ and readout plus FC0 skip. It uses master's global FC0 factorizer, layer widths
 1024/32/32, identical-stack initialization, and clipping and quantization
 semantics. Cartesian group factors and remapping are disabled. The loader
 returns one side-to-move-relative context ID in the existing dispatch input.
-The ID packs two 240-state material tuples, one five-state pawn-wing field, and
-one twelve-state king field. The material tuples use capped non-king counts,
-relative pawn bands and six heavy-material categories. The king state crosses
-relative rank order (equal, own ahead, opponent ahead), same or opposite board
-halves, and whether both kings have reached their relative third rank. The
-router sums three 512-dimensional embeddings for own material, opponent material
-and joint pawn-wing and king geometry. GELU and a linear projection produce the
+The ID packs two 240-state material tuples and one five-state pawn-wing
+field. The material tuples use capped non-king counts, relative pawn bands,
+and six heavy-material categories. The router sums three 512-dimensional
+embeddings for own material, opponent material, and pawn wing. GELU and a linear projection produce the
 64 logits. Its parameters use the base AdamW learning rate with zero weight decay.
 
 The feature transformer runs once. The primary and each challenger execute
@@ -101,8 +98,8 @@ first validation batch is also evaluated under a read-only batch solve and
 the frozen bias. This logs the dispatch gap and churn on the same positions.
 Model selection uses hard-primary task loss.
 
-Export regenerates all 3,456,000 top-1 IDs from the current router and frozen
-bias. Serialization writes the routing schema hash `0x4D4F453C` and one byte
+Export regenerates all 288,000 top-1 IDs from the current router and frozen
+bias. Serialization writes the routing schema hash `0x4D4F453D` and one byte
 per context, followed by the master FT and 64 dense payloads in expert order.
 The global factorizer is coalesced into every expert. Stockfish looks up one
 ID and propagates one complete stack. The usual version still encodes the

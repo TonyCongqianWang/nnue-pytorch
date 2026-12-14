@@ -9,11 +9,10 @@
 namespace Moe11 {
 
 constexpr int           MaterialStates = 240;
-constexpr int           KingStates     = 12;
 constexpr int           WingStates     = 5;
-constexpr int           ContextCount   = MaterialStates * MaterialStates * WingStates * KingStates;
+constexpr int           ContextCount   = MaterialStates * MaterialStates * WingStates;
 constexpr int           ExpertCount    = 64;
-constexpr std::uint32_t SchemaHash     = 0x4D4F453Cu;
+constexpr std::uint32_t SchemaHash     = 0x4D4F453Du;
 
 constexpr int relative_pawns(int pieces, int pawns) {
     const int officers = pieces - pawns;
@@ -60,7 +59,7 @@ side(int pieces, int pawnCount, int rooks, int queens, std::uint64_t bishops, st
             bool(pawns & Left) + 2 * bool(pawns & ~Left)};
 }
 
-inline int context(Side own, Side enemy, int ownKing, int enemyKing, bool blackToMove) {
+inline int context(Side own, Side enemy) {
     const int us = own.wings, them = enemy.wings;
     const int wing = us == 3 || them == 3     ? (us == them ? 0
                                                  : us == 3  ? 1
@@ -68,17 +67,7 @@ inline int context(Side own, Side enemy, int ownKing, int enemyKing, bool blackT
                    : us && them && us != them ? 3
                                               : 4;
 
-    // Orient each king from its own perspective. Files stay in board coordinates.
-    ownKing ^= 56 * blackToMove;
-    enemyKing ^= 56 * !blackToMove;
-    const int  ownRank      = ownKing / 8;
-    const int  enemyRank    = enemyKing / 8;
-    const bool bothAdvanced = ownRank >= 2 && enemyRank >= 2;
-    const int  relation     = (ownRank > enemyRank) + 2 * (ownRank < enemyRank);
-    const bool opposite     = (ownKing % 8 < 4) != (enemyKing % 8 < 4);
-    const int  king         = 6 * bothAdvanced + 2 * relation + opposite;
-    return ((own.material * MaterialStates + enemy.material) * WingStates + wing) * KingStates
-         + king;
+    return (own.material * MaterialStates + enemy.material) * WingStates + wing;
 }
 
 }  // namespace Moe11

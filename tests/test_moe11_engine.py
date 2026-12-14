@@ -12,7 +12,6 @@ from model.config import ModelConfig
 from model.model import NNUEModel
 from model.modules.features import DEFAULT_FEATURES
 from model.modules.moe11 import (
-    KING_STATES,
     MATERIAL,
     MATERIAL_STATES,
     WING_STATES,
@@ -79,22 +78,11 @@ def reference_context(board):
         wing = 3
     else:
         wing = 4
-    stm_king = board.king(board.turn)
-    opp_king = board.king(not board.turn)
-    stm_rank = chess.square_rank(stm_king)
-    opp_rank = chess.square_rank(opp_king)
-    if board.turn == chess.WHITE:
-        opp_rank = 7 - opp_rank
-    else:
-        stm_rank = 7 - stm_rank
-    relation = 0 if stm_rank == opp_rank else 1 if stm_rank > opp_rank else 2
-    opposite = (stm_king % 8 < 4) != (opp_king % 8 < 4)
-    king = 6 * (min(stm_rank, opp_rank) >= 2) + 2 * relation + opposite
-    return ((own * MATERIAL_STATES + enemy) * WING_STATES + wing) * KING_STATES + king
+    return (own * MATERIAL_STATES + enemy) * WING_STATES + wing
 
 
 def king_fixtures():
-    for relation, ranks in enumerate(((1, 1), (2, 1), (1, 2), (2, 2), (3, 2), (2, 3))):
+    for ranks in ((1, 1), (2, 1), (1, 2), (2, 2), (3, 2), (2, 3)):
         for color in (chess.WHITE, chess.BLACK):
             for opposite in (False, True):
                 board = chess.Board.empty()
@@ -107,11 +95,11 @@ def king_fixtures():
                     chess.square(7 if opposite else 2, 7 - black_rank),
                     chess.Piece(chess.KING, False),
                 )
-                yield board.fen(), 2 * relation + opposite
+                yield board.fen()
 
 
 def corpus():
-    cases = [*FIXTURES, *((fen, "") for fen, _ in king_fixtures())]
+    cases = [*FIXTURES, *((fen, "") for fen in king_fixtures())]
     rng = random.Random(11)
     for _ in range(10):
         board = chess.Board()
@@ -145,11 +133,21 @@ def test_native_context_and_h3_both_perspectives():
             }
 
 
-def test_native_king_states_for_both_sides():
-    fens, expected = zip(*king_fixtures())
+def test_native_routing_ignores_king_squares_for_both_sides():
+    fens = list(king_fixtures())
     ids = batch_from_fens("K32H3", fens)[-1]
-    assert set(expected) == set(range(12))
-    assert (ids % 12).tolist() == list(expected)
+    assert ids.unique().tolist() == [reference_context(chess.Board(fens[0]))]
+
+
+def test_native_routing_retains_pawn_wing():
+    fens = [
+        "4k3/p7/8/8/8/8/P7/4K3 w - - 0 1",
+        "4k3/7p/8/8/8/8/P7/4K3 w - - 0 1",
+    ]
+    ids = batch_from_fens("K32H3", fens)[-1]
+    assert ids.tolist() == [reference_context(chess.Board(fen)) for fen in fens]
+    assert (ids // WING_STATES).unique().numel() == 1
+    assert (ids % WING_STATES).tolist() == [4, 3]
 
 
 @pytest.mark.skipif(

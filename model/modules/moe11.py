@@ -12,11 +12,9 @@ from .moe11_balance import gather_and_solve
 
 EXPERTS = 64
 MATERIAL_STATES = 240
-KING_STATES = 12
 WING_STATES = 5
-GEOMETRY_STATES = KING_STATES * WING_STATES
-CONTEXTS = MATERIAL_STATES**2 * GEOMETRY_STATES
-SCHEMA_HASH = 0x4D4F453C
+CONTEXTS = MATERIAL_STATES**2 * WING_STATES
+SCHEMA_HASH = 0x4D4F453D
 LOADER_KEY = "moe11"
 EMBEDDING_DIM = 512
 BALANCE_POWER = -0.65
@@ -117,7 +115,7 @@ class JointRouter(nn.Module):
         self.probe_step = 0
         self.fields = nn.ModuleList(
             nn.Embedding(size, EMBEDDING_DIM)
-            for size in (MATERIAL_STATES, MATERIAL_STATES, GEOMETRY_STATES)
+            for size in (MATERIAL_STATES, MATERIAL_STATES, WING_STATES)
         )
         for field in self.fields:
             nn.init.uniform_(field.weight, -0.125, 0.125)
@@ -159,6 +157,8 @@ class JointRouter(nn.Module):
         super().__setstate__(state)
         if not hasattr(self, "projection"):
             raise ValueError("Unsupported MOE11 router architecture in pickled model")
+        if self.fields[2].num_embeddings != WING_STATES:
+            raise ValueError("MOE11 routing schema mismatch in pickled model")
         if not hasattr(self, "score_range"):
             self.score_range = 0.0
             self._init_controller_diagnostics()
@@ -211,14 +211,14 @@ class JointRouter(nn.Module):
     def raw_logits(
         self, context_id: Tensor, weights: tuple[Tensor, ...] | None = None
     ) -> Tensor:
-        pair = context_id // GEOMETRY_STATES
+        pair = context_id // WING_STATES
         if weights is None:
             weights = tuple(self.parameters())
-        own, enemy, geometry, projection = weights
+        own, enemy, wing, projection = weights
         hidden = (
             F.embedding(pair // MATERIAL_STATES, own).float()
             + F.embedding(pair % MATERIAL_STATES, enemy).float()
-            + F.embedding(context_id % GEOMETRY_STATES, geometry).float()
+            + F.embedding(context_id % WING_STATES, wing).float()
         )
         # Keep router logits in FP32 even if the evaluator uses autocast.
         with torch.autocast(device_type=hidden.device.type, enabled=False):

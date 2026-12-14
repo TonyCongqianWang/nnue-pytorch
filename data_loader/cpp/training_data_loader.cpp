@@ -495,8 +495,7 @@ static int moe11_context(const Position& pos) {
                            pos.piecesBB(Piece(PieceType::Bishop, c)).bits(), pawns.bits());
     };
     const Color stm = pos.sideToMove();
-    return Moe11::context(side(stm), side(!stm), int(pos.kingSquare(stm)),
-                          int(pos.kingSquare(!stm)), stm == Color::Black);
+    return Moe11::context(side(stm), side(!stm));
 }
 
 int LayerStackKeys::index(const Position& pos) const {

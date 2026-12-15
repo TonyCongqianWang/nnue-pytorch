@@ -3,7 +3,6 @@
 import numpy as np
 
 from ..modules.moe11 import (
-    EXPERTS,
     MATERIAL,
     MATERIAL_STATES,
     WING_STATES,
@@ -13,13 +12,14 @@ from ..modules.moe11 import (
 def routing_profile(lut, validation_counts, training_counts):
     """Return a compact table in the same format as the MoE10 routing profile."""
     ids = np.asarray(lut, dtype=np.int64).reshape(-1)
-    counts = np.bincount(ids, minlength=EXPERTS)
     val = np.asarray(validation_counts, dtype=np.int64)
     train = np.asarray(training_counts, dtype=np.int64)
+    num_experts = len(train)
+    counts = np.bincount(ids, minlength=num_experts)
     material = np.asarray(MATERIAL)
-    sums = np.zeros((4, EXPERTS))
-    heavy = np.zeros((2, EXPERTS, 6), dtype=np.int64)
-    wings = np.zeros((EXPERTS, WING_STATES), dtype=np.int64)
+    sums = np.zeros((4, num_experts))
+    heavy = np.zeros((2, num_experts, 6), dtype=np.int64)
+    wings = np.zeros((num_experts, WING_STATES), dtype=np.int64)
     for start in range(0, ids.size, 65536):
         chunk = ids[start : start + 65536]
         context = np.arange(start, start + chunk.size)
@@ -27,15 +27,15 @@ def routing_profile(lut, validation_counts, training_counts):
         own = material[pair // MATERIAL_STATES]
         opp = material[pair % MATERIAL_STATES]
         for i, field in enumerate((own[:, 0], opp[:, 0], own[:, 1], opp[:, 1])):
-            sums[i] += np.bincount(chunk, weights=field, minlength=EXPERTS)
+            sums[i] += np.bincount(chunk, weights=field, minlength=num_experts)
         for i, side in enumerate((own, opp)):
             heavy[i] += np.bincount(
-                chunk * 6 + side[:, 2], minlength=EXPERTS * 6
-            ).reshape(EXPERTS, 6)
+                chunk * 6 + side[:, 2], minlength=num_experts * 6
+            ).reshape(num_experts, 6)
         wing = context % WING_STATES
         wings += np.bincount(
-            chunk * WING_STATES + wing, minlength=EXPERTS * WING_STATES
-        ).reshape(EXPERTS, WING_STATES)
+            chunk * WING_STATES + wing, minlength=num_experts * WING_STATES
+        ).reshape(num_experts, WING_STATES)
     means = sums / counts.clip(min=1)
 
     def shares(values, total):

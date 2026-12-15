@@ -9,7 +9,6 @@ from .modules import ComposedFeatureTransformer, LayerStacks, get_feature_cls
 from .modules.layer_stacks import stack_count, stack_keys
 from .modules.moe11 import (
     CONTEXTS,
-    EXPERTS,
     LOADER_KEY,
     JointRouter,
     RouteCandidates,
@@ -47,7 +46,11 @@ class NNUEModel(nn.Module):
         self.feature_name = self.input.FEATURE_NAME
         self.input_feature_name = self.input.INPUT_FEATURE_NAME
         self.feature_hash = self.input.HASH
-        count = EXPERTS if config.moe11 else stack_count(stack_keys(config.ls_keys))
+        count = (
+            config.moe_experts
+            if config.moe11
+            else stack_count(stack_keys(config.ls_keys))
+        )
         dense_config = replace(config, ls_factors="") if config.moe11 else config
         self.layer_stacks = LayerStacks(count, dense_config, self.quantization)
         self.num_ls_buckets = self.layer_stacks.count
@@ -66,6 +69,7 @@ class NNUEModel(nn.Module):
                 bias_span=config.moe11_bias_span,
                 z_loss_weight=config.moe11_z_loss_weight,
                 num_candidates=config.moe11_candidates,
+                num_experts=count,
                 bias_decay=config.moe11_bias_decay,
                 bias_update_rate=config.moe11_bias_update_rate,
                 balance_power=config.moe_balance_power,

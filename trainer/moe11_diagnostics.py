@@ -364,12 +364,20 @@ class RoutingDiagnostics:
             )
             route_summary = " | ".join(
                 f"{label} rank={metrics[f'heldout_{name}_rank']:.2f} "
+                f"rank_fraction={metrics[f'heldout_{name}_rank_fraction']:.1%} "
                 f"top16={metrics[f'heldout_{name}_top16']:.1%} "
                 f"loss={metrics[f'heldout_{name}_loss']:.6g} "
-                f"regret={metrics[f'heldout_{name}_regret']:.6g}"
+                f"regret={metrics[f'heldout_{name}_regret']:.6g} "
+                f"gain_vs_random={metrics[f'heldout_{name}_gain_vs_random']:.6g}"
                 for label, name in routes
             )
             print(f"[MOE11 all-expert sample] {route_summary}", flush=True)
+            print(
+                f"[MOE11 expert scores] across_expert_std="
+                f"{metrics['heldout_expert_score_std']:.2f} "
+                f"p10_to_p90={metrics['heldout_expert_score_p10_p90']:.2f} NNUE units",
+                flush=True,
+            )
             print(
                 "[MOE11 raw scores] "
                 f"top_gap_p95={metrics['heldout_raw_top_gap_p95']:.4f} "
@@ -474,7 +482,7 @@ class RoutingDiagnostics:
         ema = self.router.traffic_ema.tolist()
         bias = self.router.bias.tolist()
         lut = self.router.lookup_table().cpu()
-        # Count on the host once instead of contending on 64 CUDA bins.
+        # Count on the host once instead of contending on CUDA bins.
         lut_counts = lut.long().bincount(minlength=len(primary)).tolist()
 
         validation = self.latest is not None and self.latest[0] == step

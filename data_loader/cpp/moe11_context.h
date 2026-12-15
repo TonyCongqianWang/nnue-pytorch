@@ -11,7 +11,6 @@ namespace Moe11 {
 constexpr int           MaterialStates = 240;
 constexpr int           WingStates     = 5;
 constexpr int           ContextCount   = MaterialStates * MaterialStates * WingStates;
-constexpr int           ExpertCount    = 64;
 constexpr std::uint32_t SchemaHash     = 0x4D4F453Du;
 
 constexpr int relative_pawns(int pieces, int pawns) {

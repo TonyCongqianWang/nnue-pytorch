@@ -6,7 +6,7 @@ import tyro
 from tyro.conf import OmitArgPrefixes
 
 from .modules import FeatureConfig, LayerStacksConfig
-from .modules.moe11 import BALANCE_POWER
+from .modules.moe11 import BALANCE_POWER, EXPERTS, SUPPORTED_EXPERT_COUNTS
 from .optimizers import OptimizerConfig
 from .quantize import QuantizationConfig
 
@@ -15,7 +15,9 @@ from .quantize import QuantizationConfig
 @dataclass(kw_only=True)
 class ModelConfig(LayerStacksConfig):
     moe11: Annotated[bool, tyro.conf.arg(name="moe", aliases=("--moe11",))] = False
-    """Learn one joint route for 64 complete dense stacks."""
+    """Learn one joint route for complete dense stacks."""
+    moe_experts: int = EXPERTS
+    """Number of learned dense stacks, either 64 or 128."""
     moe11_alpha: Annotated[
         float, tyro.conf.arg(name="moe-alpha", aliases=("--moe11-alpha",))
     ] = 1.0
@@ -106,9 +108,9 @@ class ModelConfig(LayerStacksConfig):
         if not math.isfinite(self.moe_balance_power) or self.moe_balance_power > 0:
             raise ValueError("MoE balance power must be finite and nonpositive")
         if self.ls_remap_data or self.ls_remap_table:
-            raise ValueError(
-                "MOE11 requires all 64 experts; clear layer-stack remapping"
-            )
+            raise ValueError("MOE11 requires all experts; clear layer-stack remapping")
+        if self.moe_experts not in SUPPORTED_EXPERT_COUNTS:
+            raise ValueError("MOE11 supports 64 or 128 experts")
         if not math.isfinite(self.moe11_alpha) or self.moe11_alpha < 0:
             raise ValueError("MOE11 alpha must be finite and nonnegative")
         if not math.isfinite(self.moe11_temperature) or self.moe11_temperature <= 0:

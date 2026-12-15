@@ -12,7 +12,13 @@ from torch import nn
 
 from ..config import ModelConfig
 from ..model import NNUEModel
-from ..modules.moe11 import CONTEXTS, EXPERTS, LOADER_KEY, SCHEMA_HASH
+from ..modules.moe11 import (
+    CONTEXTS,
+    EXPERTS,
+    LOADER_KEY,
+    SCHEMA_HASH,
+    SUPPORTED_EXPERT_COUNTS,
+)
 from ..modules.stack_table import table_to_str
 
 
@@ -164,7 +170,7 @@ class NNUEWriter:
         self.int32(table_hash)
         if learned:
             self.int32(CONTEXTS)
-            self.int32(EXPERTS)
+            self.int32(layer_stacks.count)
             lut = (
                 model.route_lut
                 if model.route_lut is not None
@@ -332,15 +338,23 @@ class NNUEReader:
         lut = None
         if table_hash == SCHEMA_HASH:
             self.read_int32(CONTEXTS)
-            self.read_int32(EXPERTS)
+            stored_count = self.read_int32()
+            if stored_count not in SUPPORTED_EXPERT_COUNTS:
+                raise ValueError("Unsupported MOE11 expert count")
             raw_lut = bytearray(self.f.read(CONTEXTS))
             if len(raw_lut) != CONTEXTS:
                 raise EOFError("Truncated MOE11 routing LUT")
             lut = torch.frombuffer(raw_lut, dtype=torch.uint8)
-            if lut.max().item() >= EXPERTS:
+            if lut.max().item() >= stored_count:
                 raise ValueError("Invalid MOE11 routing LUT")
-            config = replace(config, moe11=True, ls_remap_data="", ls_remap_table="")
-            raw_count = stored_count = EXPERTS
+            config = replace(
+                config,
+                moe11=True,
+                moe_experts=stored_count,
+                ls_remap_data="",
+                ls_remap_table="",
+            )
+            raw_count = stored_count
         elif (
             table_hash in (STACK_TABLE_HASH, MATCHED_CONTROL_HASH) and not config.moe11
         ):

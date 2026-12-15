@@ -1,4 +1,4 @@
-"""One full-context router for MOE11's 64 complete dense stacks."""
+"""One full-context router for MOE11 complete dense stacks."""
 
 import math
 from typing import NamedTuple
@@ -11,6 +11,7 @@ from torch.nn import functional as F
 from .moe11_balance import gather_and_solve
 
 EXPERTS = 64
+SUPPORTED_EXPERT_COUNTS = (EXPERTS, 128)
 MATERIAL_STATES = 240
 WING_STATES = 5
 CONTEXTS = MATERIAL_STATES**2 * WING_STATES
@@ -63,9 +64,14 @@ def router_z_loss(logits: Tensor) -> Tensor:
     return ((z - floor) * (z + floor)).mean()
 
 
-def replace_last_with_uniform_probe(ranked_ids: Tensor, generator: torch.Generator):
+def replace_last_with_uniform_probe(
+    ranked_ids: Tensor, generator: torch.Generator, num_experts: int
+):
     uniform = torch.randint(
-        EXPERTS - 4, ranked_ids.shape[:1], device=ranked_ids.device, generator=generator
+        num_experts - 4,
+        ranked_ids.shape[:1],
+        device=ranked_ids.device,
+        generator=generator,
     )
     for blocked in ranked_ids.sort(dim=1).values.unbind(dim=1):
         uniform = uniform + (uniform >= blocked)
@@ -95,11 +101,14 @@ class JointRouter(nn.Module):
         bias_span: float = 0.0,
         z_loss_weight: float = 1e-4,
         num_candidates: int = 2,
+        num_experts: int = EXPERTS,
         bias_decay: float = 1.0,
         bias_update_rate: float = 0.1,
         balance_power: float = BALANCE_POWER,
     ):
         super().__init__()
+        if num_experts not in SUPPORTED_EXPERT_COUNTS:
+            raise ValueError("MOE11 supports 64 or 128 experts")
         self.exploration = exploration
         self.balance = balance
         self.dispatch_policy = dispatch_policy
@@ -119,21 +128,27 @@ class JointRouter(nn.Module):
         )
         for field in self.fields:
             nn.init.uniform_(field.weight, -0.125, 0.125)
-        self.projection = nn.Linear(EMBEDDING_DIM, EXPERTS, bias=False)
-        self.register_buffer("bias", torch.zeros(EXPERTS))
-        self.register_buffer("last_dispatch_bias", torch.zeros(EXPERTS))
+        self.projection = nn.Linear(EMBEDDING_DIM, num_experts, bias=False)
+        self.register_buffer("bias", torch.zeros(num_experts))
+        self.register_buffer("last_dispatch_bias", torch.zeros(num_experts))
         self.register_buffer(
-            "uniform", torch.full((EXPERTS,), 1 / EXPERTS), persistent=False
+            "uniform", torch.full((num_experts,), 1 / num_experts), persistent=False
         )
         self._init_controller_diagnostics(balance_power)
         self._init_bias_diagnostics()
         self.register_buffer("traffic_ema", self.uniform.clone())
-        self.register_buffer("primary_counts", torch.zeros(EXPERTS, dtype=torch.int64))
+        self.register_buffer(
+            "primary_counts", torch.zeros(num_experts, dtype=torch.int64)
+        )
         self.register_buffer("probe_counts", torch.zeros_like(self.primary_counts))
+
+    @property
+    def num_experts(self) -> int:
+        return self.projection.out_features
 
     def _init_controller_diagnostics(self, balance_power: float = BALANCE_POWER):
         target = (
-            torch.arange(1, EXPERTS + 1, device=self.uniform.device)
+            torch.arange(1, self.num_experts + 1, device=self.uniform.device)
             .float()
             .pow(balance_power)
         )
@@ -179,6 +194,7 @@ class JointRouter(nn.Module):
     def get_extra_state(self):
         return {
             "schema": SCHEMA_HASH,
+            "num_experts": self.num_experts,
             "feature_hash": self.feature_hash,
             "seed": self.seed,
             "probe_step": self.probe_step,
@@ -193,6 +209,8 @@ class JointRouter(nn.Module):
     def set_extra_state(self, state):
         if (state["schema"], state["feature_hash"]) != (SCHEMA_HASH, self.feature_hash):
             raise ValueError("MOE11 checkpoint routing or feature schema mismatch")
+        if state.get("num_experts", EXPERTS) != self.num_experts:
+            raise ValueError("MOE11 checkpoint expert count mismatch")
         self.seed = state["seed"]
         self.probe_step = state["probe_step"]
         self.score_range = state.get("score_range", 0.0)
@@ -287,12 +305,12 @@ class JointRouter(nn.Module):
             )
             if self.probe_outside_top_four:
                 ranked_ids = torch.cat((primary[:, None], challengers), dim=1)
-                challengers = replace_last_with_uniform_probe(ranked_ids, generator)[
-                    :, 1:
-                ]
+                challengers = replace_last_with_uniform_probe(
+                    ranked_ids, generator, self.num_experts
+                )[:, 1:]
             else:
                 random_id = torch.randint(
-                    EXPERTS - 1,
+                    self.num_experts - 1,
                     primary.shape,
                     device=primary.device,
                     generator=generator,

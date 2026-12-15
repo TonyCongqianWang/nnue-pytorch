@@ -879,6 +879,42 @@ def test_aggregate_export_histogram_preserves_network_bytes(capsys):
     assert "At quantization bounds: 1 (" in report
 
 
+def test_128_expert_training_and_validation():
+    from model.modules.stack_table import use_checkpoint_stack_table
+
+    nnue = make_nnue(
+        moe_experts=128,
+        moe11_candidates=4,
+        moe11_exploration=0.0,
+        ls_shared_factorizer=False,
+    )
+    router = nnue.model.router
+    batch = make_batch(37)
+    assert router.rank_target.shape == (128,)
+    nnue.train()
+    with torch.no_grad():
+        router.bias[-1] = 2
+    prediction = nnue.predict_batch(batch, 1, update_routes=True)
+    assert prediction.route.primary.shape == (37,)
+    assert prediction.route.challengers.shape == (37, 3)
+    assert router.primary_counts.sum().item() == 37
+
+    nnue.eval()
+    with torch.no_grad():
+        router.bias[-1] = 2
+    outputs = nnue.val_step(batch, 0, 1)
+    counts, regret = outputs["routing_traffic"]
+    assert counts.shape == (3, 128)
+    assert counts[:2, -1].sum().item() == 37
+    assert regret.shape == (2, 128)
+    assert 0 <= outputs["routing"]["heldout_export_bias_rank_fraction"] <= 1
+
+    rd = NNUEConfig()
+    checkpoint = {"state_dict": nnue.state_dict()}
+    use_checkpoint_stack_table(rd, checkpoint)
+    assert rd.model_config.moe11 and rd.model_config.moe_experts == 128
+
+
 def test_unfactorized_moe_preserves_initialization_and_non_stack_rates():
     def setup(extra_args):
         config = tyro.cli(

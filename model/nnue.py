@@ -191,6 +191,7 @@ def calculate_moe11_losses(
     uniform_challenger=False,
     record_router_gradients=False,
     *,
+    num_experts=EXPERTS,
     kl_tau=None,
     kl_smoothing=0.05,
     margin_weight=0.0,
@@ -285,7 +286,7 @@ def calculate_moe11_losses(
             positive_regret = weights * advantage.clamp_min(0)
             # Sum weighted regret and its denominator by frozen primary.
             values = torch.cat((positive_regret, weights), dim=1).T
-            metrics["expert_regret"] = values.new_zeros((2, EXPERTS)).scatter_add_(
+            metrics["expert_regret"] = values.new_zeros((2, num_experts)).scatter_add_(
                 1, validation_primary.expand(2, -1), values
             )
         if promoted_primary is not None:
@@ -736,14 +737,18 @@ class NNUE(nn.Module):
         outputs = {"val_loss": main, "routing": metrics}
         if isinstance(predictions, CandidatePredictions):
             primary = predictions.route.primary
-            game_or_tree = primary + (batch[4].flatten() > 1).long() * EXPERTS
-            counts = primary.new_zeros(3 * EXPERTS)
+            num_experts = self.model.router.num_experts
+            game_or_tree = primary + (batch[4].flatten() > 1).long() * num_experts
+            counts = primary.new_zeros(3 * num_experts)
             indices = torch.cat(
-                (game_or_tree, predictions.route.challengers.flatten() + 2 * EXPERTS)
+                (
+                    game_or_tree,
+                    predictions.route.challengers.flatten() + 2 * num_experts,
+                )
             )
             counts.scatter_add_(0, indices, torch.ones_like(indices))
             outputs["routing_traffic"] = (
-                counts.view(3, EXPERTS),
+                counts.view(3, num_experts),
                 metrics.pop("expert_regret"),
             )
             outputs["routing_gap_loss"] = metrics.pop("gap_loss")
@@ -793,12 +798,19 @@ class NNUE(nn.Module):
         solved = router.batch_bias(router(self._routing_sample_contexts))
         live = (logits + solved).argmax(dim=1)
         ft = self.model.forward_ft(*sample[:4], *quantization)
-        ids = torch.arange(EXPERTS, device=ft.device).expand(len(ft), -1)
+        ids = torch.arange(router.num_experts, device=ft.device).expand(len(ft), -1)
         prepared = self.model.layer_stacks.prepare(quantization[1])
         predictions = self.model.probe_stacks(ft, ids, *quantization, prepared)
         costs = unreduced_sf_loss(predictions * scale, target, params)
         best_cost = costs.amin(dim=1, keepdim=True)
-        metrics = {}
+        random_cost = costs.mean(dim=1, keepdim=True)
+        scores = predictions.float() * scale
+        score_std = scores.std(dim=1, correction=0)
+        low, high = torch.quantile(scores, scores.new_tensor([0.1, 0.9]), dim=1)
+        metrics = {
+            "heldout_expert_score_std": weighted_mean(score_std[:, None], weights),
+            "heldout_expert_score_p10_p90": weighted_mean((high - low)[:, None], weights),
+        }
         if router.probe_outside_top_four:
             # Replay training's candidate selection on the fixed sample
             # without updating the controller or evaluating another stack.
@@ -809,7 +821,9 @@ class NNUE(nn.Module):
             other = hard_scores.scatter(1, primary, -torch.inf).topk(3, dim=1)
             ranked = torch.cat((primary, other.indices), dim=1)
             generator = torch.Generator(device=logits.device).manual_seed(router.seed)
-            candidates = replace_last_with_uniform_probe(ranked, generator)
+            candidates = replace_last_with_uniform_probe(
+                ranked, generator, router.num_experts
+            )
             scores = raw.gather(1, candidates)
             metrics.update(
                 temperature_gradient_agreement(
@@ -829,6 +843,12 @@ class NNUE(nn.Module):
             )
             metrics[f"heldout_{name}_loss"] = weighted_mean(chosen, weights)
             metrics[f"heldout_{name}_rank"] = weighted_mean(rank, weights)
+            metrics[f"heldout_{name}_rank_fraction"] = weighted_mean(
+                (rank - 1) / (router.num_experts - 1), weights
+            )
+            metrics[f"heldout_{name}_gain_vs_random"] = weighted_mean(
+                random_cost - chosen, weights
+            )
             metrics[f"heldout_{name}_top16"] = weighted_mean(
                 (rank <= 16).float(), weights
             )
@@ -838,7 +858,7 @@ class NNUE(nn.Module):
         top = raw.topk(2, dim=1).values
         bottom, bottom_ids = raw.topk(2, dim=1, largest=False)
         gap_quantile = raw.new_tensor(0.95)
-        minimum_counts = bottom_ids[:, 0].bincount(minlength=EXPERTS)
+        minimum_counts = bottom_ids[:, 0].bincount(minlength=router.num_experts)
         if dist.is_available() and dist.is_initialized():
             dist.all_reduce(minimum_counts)
         minimum_id = minimum_counts.argmax()
@@ -950,6 +970,7 @@ class NNUE(nn.Module):
                 uniform_challenger=self.training
                 and self.model.router.probe_outside_top_four,
                 record_router_gradients=record_router_gradients,
+                num_experts=self.model.router.num_experts,
                 kl_tau=mc.moe_kl_tau,
                 kl_smoothing=mc.moe_kl_smoothing,
                 margin_weight=mc.moe_margin_weight,

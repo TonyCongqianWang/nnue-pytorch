@@ -150,15 +150,16 @@ def test_native_routing_retains_pawn_wing():
     assert (ids % WING_STATES).tolist() == [4, 3]
 
 
+@pytest.mark.parametrize("num_experts", [64, 128])
 @pytest.mark.skipif(
     not os.getenv("MOE11_ENGINE_PROBE"),
     reason="Set MOE11_ENGINE_PROBE to a linked fixture",
 )
 @torch.no_grad()
-def test_engine_h3_incremental_qat_shared_id_and_roundtrip(tmp_path):
+def test_engine_h3_incremental_qat_shared_id_and_roundtrip(tmp_path, num_experts):
     probe = os.environ["MOE11_ENGINE_PROBE"]
     torch.manual_seed(11)
-    config = ModelConfig(moe11=True)
+    config = ModelConfig(moe11=True, moe_experts=num_experts)
     model = NNUEModel(DEFAULT_FEATURES, config).eval()
     stacks = model.layer_stacks
     # Distinct expert biases and readout rows make both a wrong expert and a
@@ -167,6 +168,9 @@ def test_engine_h3_incremental_qat_shared_id_and_roundtrip(tmp_path):
         layer.linear.bias.add_(0.03 * torch.randn_like(layer.linear.bias))
         layer.linear.weight.add_(0.003 * torch.randn_like(layer.linear.weight))
     stacks.l1.factorized_linear.weight.normal_(0, 0.002)
+    if num_experts == 128:
+        # Exercise high expert IDs even in a small fixture.
+        model.router.bias[-1] = 2
     model.clip_weights(include_input=True)
     net = tmp_path / "moe11.nnue"
     original = NNUEWriter(model, description="MOE11 parity fixture").buf
@@ -211,8 +215,11 @@ def test_engine_h3_incremental_qat_shared_id_and_roundtrip(tmp_path):
             )
             assert index == sorted(engine[1:]), fen
     with net.open("rb") as f:
-        reader = NNUEReader(f, DEFAULT_FEATURES, config).model
+        reader = NNUEReader(f, DEFAULT_FEATURES, ModelConfig()).model
+    assert reader.layer_stacks.count == num_experts
     expected_ids = reader.route_lut[ids].long()
+    if num_experts == 128:
+        assert expected_ids.max().item() == 127
     assert expected_ids.tolist() == [route[1] for route, _, _ in observed]
     assert torch.equal(expected_ids, model.router.inference_ids(ids))
     scale = model.quantization.nnue2score
@@ -224,32 +231,36 @@ def test_engine_h3_incremental_qat_shared_id_and_roundtrip(tmp_path):
     )
     torch.testing.assert_close(model_output, engine_output, rtol=0, atol=1)
 
-    control = tmp_path / "control.nnue"
-    model.ls_keys = MATCHED_CONTROL_KEYS
-    model.router = None
-    control.write_bytes(NNUEWriter(model).buf)
-    sample = [start for start, _ in FIXTURES]
-    control_batch = batch_from_fens(
-        model.input_feature_name, sample, MATCHED_CONTROL_KEYS
-    )
-    proc = subprocess.run(
-        [probe, str(control)],
-        input="".join(f"{fen}\n\n" for fen in sample),
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    output = [
-        list(map(int, line.split(" | ")[0].split()[1:]))
-        for line in proc.stdout.splitlines()
-    ]
-    assert [bucket for _, bucket, _ in output] == control_batch[-1].tolist()
-    torch.testing.assert_close(
-        (model(*control_batch[:4], control_batch[-1]) * scale).round().int().flatten(),
-        torch.tensor([value for _, _, value in output], dtype=torch.int32),
-        atol=1,
-        rtol=0,
-    )
+    if num_experts == 64:
+        control = tmp_path / "control.nnue"
+        model.ls_keys = MATCHED_CONTROL_KEYS
+        model.router = None
+        control.write_bytes(NNUEWriter(model).buf)
+        sample = [start for start, _ in FIXTURES]
+        control_batch = batch_from_fens(
+            model.input_feature_name, sample, MATCHED_CONTROL_KEYS
+        )
+        proc = subprocess.run(
+            [probe, str(control)],
+            input="".join(f"{fen}\n\n" for fen in sample),
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        output = [
+            list(map(int, line.split(" | ")[0].split()[1:]))
+            for line in proc.stdout.splitlines()
+        ]
+        assert [bucket for _, bucket, _ in output] == control_batch[-1].tolist()
+        torch.testing.assert_close(
+            (model(*control_batch[:4], control_batch[-1]) * scale)
+            .round()
+            .int()
+            .flatten(),
+            torch.tensor([value for _, _, value in output], dtype=torch.int32),
+            atol=1,
+            rtol=0,
+        )
 
     # Check the engine rejects the old H3 identity even with an otherwise
     # current-format payload, and refuses out-of-range LUT entries.
@@ -262,7 +273,7 @@ def test_engine_h3_incremental_qat_shared_id_and_roundtrip(tmp_path):
     )
     struct.pack_into("<I", original, 4, header_hash)
     lut_offset = 24 + struct.unpack_from("<I", original, 8)[0]
-    original[lut_offset] = 64
+    original[lut_offset] = num_experts
     net.write_bytes(original)
     assert (
         subprocess.run([probe, str(net)], capture_output=True, check=False).returncode

@@ -73,11 +73,12 @@ def use_checkpoint_stack_table(nnue_config, checkpoint: dict) -> None:
     mc = nnue_config.model_config
     for name, state in checkpoint["state_dict"].items():
         if name.endswith("router._extra_state"):
-            from .moe11 import SCHEMA_HASH
+            from .moe11 import EXPERTS, SCHEMA_HASH
 
             if state.get("schema") != SCHEMA_HASH:
                 raise ValueError("Unsupported checkpoint routing schema")
             mc.moe11 = True
+            mc.moe_experts = state.get("num_experts", EXPERTS)
             mc.__post_init__()
             return
     if not mc.ls_remap_table:

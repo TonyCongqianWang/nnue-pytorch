@@ -14,7 +14,8 @@ commits from the TonyCongqianWang forks.
 
 ## Architecture and gradient contract
 
-`--moe11` allocates 64 independent parameter slots for the master FC0, FC1,
+`--moe11` allocates 64 independent parameter slots by default (or 128
+with `--moe-experts=128`) for the master FC0, FC1,
 and readout plus FC0 skip. It uses master's global FC0 factorizer, layer widths
 1024/32/32, identical-stack initialization, and clipping and quantization
 semantics. Cartesian group factors and remapping are disabled. The loader
@@ -100,7 +101,7 @@ Model selection uses hard-primary task loss.
 
 Export regenerates all 288,000 top-1 IDs from the current router and frozen
 bias. Serialization writes the routing schema hash `0x4D4F453D` and one byte
-per context, followed by the master FT and 64 dense payloads in expert order.
+per context, followed by the master FT and the dense payloads in expert order.
 The global factorizer is coalesced into every expert. Stockfish looks up one
 ID and propagates one complete stack. The usual version still encodes the
 master dense and FT layout. Stockfish reads the original 192-key payload and

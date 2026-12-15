@@ -336,6 +336,14 @@ class RoutingDiagnostics:
                 f"correction_to_base={self.train_metrics['margin_to_base_grad_ratio']:.4f}",
                 flush=True,
             )
+        if "jitter_assignment_flip_rate" in self.train_metrics:
+            print(
+                "[MoE balance jitter] "
+                f"assignment_flips={self.train_metrics['jitter_assignment_flip_rate']:.3%} "
+                f"bottom_quarter_gained={self.train_metrics['jitter_bottom_quarter_gained_rate']:.3%} "
+                f"bottom_quarter_lost={self.train_metrics['jitter_bottom_quarter_lost_rate']:.3%}",
+                flush=True,
+            )
         if "uniform_challenger_win_rate" in self.train_metrics:
             print(
                 "[MOE11 uniform challenger] "

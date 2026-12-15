@@ -665,6 +665,12 @@ class NNUE(nn.Module):
         )
         self.loss_metrics["train_loss_epoch"].update(main.detach())
         costs = metrics.pop("gradient_costs", None)
+        if costs is not None and self.model.router.balance_jitter:
+            metrics.update(
+                self.model.router.jitter_assignment_metrics(
+                    batch[-1], predictions.route.primary
+                )
+            )
         gradients = (
             self.router_gradient_components(batch[-1], predictions.route, costs)
             if costs is not None
@@ -809,7 +815,9 @@ class NNUE(nn.Module):
         low, high = torch.quantile(scores, scores.new_tensor([0.1, 0.9]), dim=1)
         metrics = {
             "heldout_expert_score_std": weighted_mean(score_std[:, None], weights),
-            "heldout_expert_score_p10_p90": weighted_mean((high - low)[:, None], weights),
+            "heldout_expert_score_p10_p90": weighted_mean(
+                (high - low)[:, None], weights
+            ),
         }
         if router.probe_outside_top_four:
             # Replay training's candidate selection on the fixed sample

@@ -105,12 +105,16 @@ class JointRouter(nn.Module):
         bias_decay: float = 1.0,
         bias_update_rate: float = 0.1,
         balance_power: float = BALANCE_POWER,
+        balance_strength: float = BALANCE_STRENGTH,
+        balance_jitter: float = 0.0,
     ):
         super().__init__()
         if num_experts not in SUPPORTED_EXPERT_COUNTS:
             raise ValueError("MOE11 supports 64 or 128 experts")
         self.exploration = exploration
         self.balance = balance
+        self.balance_strength = balance_strength
+        self.balance_jitter = balance_jitter
         self.dispatch_policy = dispatch_policy
         self.score_range = score_range
         self.bias_span = bias_span
@@ -188,6 +192,10 @@ class JointRouter(nn.Module):
             self.bias_update_rate = 0.1
         if not hasattr(self, "bias_decay"):
             self.bias_decay = 1.0
+        if not hasattr(self, "balance_strength"):
+            self.balance_strength = BALANCE_STRENGTH
+        if not hasattr(self, "balance_jitter"):
+            self.balance_jitter = 0.0
         if not hasattr(self, "last_starting_bias"):
             self._init_bias_diagnostics()
 
@@ -204,6 +212,8 @@ class JointRouter(nn.Module):
             "num_candidates": self.num_candidates,
             "bias_decay": self.bias_decay,
             "bias_update_rate": self.bias_update_rate,
+            "balance_strength": self.balance_strength,
+            "balance_jitter": self.balance_jitter,
         }
 
     def set_extra_state(self, state):
@@ -219,6 +229,8 @@ class JointRouter(nn.Module):
         self.num_candidates = state.get("num_candidates", 2)
         self.bias_decay = state.get("bias_decay", 1.0)
         self.bias_update_rate = state.get("bias_update_rate", 0.1)
+        self.balance_strength = state.get("balance_strength", BALANCE_STRENGTH)
+        self.balance_jitter = state.get("balance_jitter", 0.0)
 
     def _load_from_state_dict(self, *args, **kwargs):
         super()._load_from_state_dict(*args, **kwargs)
@@ -257,15 +269,21 @@ class JointRouter(nn.Module):
         return center(self.bias.detach()) * self.bias_decay
 
     @torch.no_grad()
-    def batch_bias(self, logits: Tensor, *, record: bool = False) -> Tensor:
-        persistent = self.starting_bias()
+    def batch_bias(
+        self,
+        logits: Tensor,
+        *,
+        record: bool = False,
+        starting_bias: Tensor | None = None,
+    ) -> Tensor:
+        persistent = self.starting_bias() if starting_bias is None else starting_bias
         if not self.balance:
             return persistent
         solved, baseline, target = gather_and_solve(
             logits,
             persistent,
             self.rank_target,
-            BALANCE_STRENGTH,
+            self.balance_strength,
             BALANCE_MAX_STRENGTH,
             self.bias_span,
         )
@@ -278,14 +296,33 @@ class JointRouter(nn.Module):
     @torch.no_grad()
     def select(self, logits: Tensor, training: bool):
         persistent = self.starting_bias() if training else center(self.bias)
+        dispatch_logits = logits
+        if training and self.balance_jitter:
+            rank = (
+                dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
+            )
+            # Keep jitter independent of the challenger and lambda random streams.
+            seed = (
+                (self.seed ^ 0xD1B54A32D192ED03)
+                + 0x9E3779B97F4A7C15 * self.probe_step
+                + rank
+            )
+            generator = torch.Generator(device=logits.device).manual_seed(seed % 2**64)
+            dispatch_logits = (
+                torch.empty_like(logits)
+                .uniform_(
+                    -self.balance_jitter, self.balance_jitter, generator=generator
+                )
+                .add_(logits)
+            )
         solved = (
-            self.batch_bias(logits, record=True)
+            self.batch_bias(dispatch_logits, record=True)
             if training and self.balance
             else persistent
         )
         dispatch = solved if self.dispatch_policy == "batch" else persistent
 
-        scores = logits + dispatch
+        scores = dispatch_logits + dispatch
         primary = scores.argmax(dim=1)
         remaining = scores.scatter(1, primary[:, None], -torch.inf)
         if self.num_candidates == 2:
@@ -355,6 +392,28 @@ class JointRouter(nn.Module):
             forced,
             disagreement,
         )
+
+    @torch.no_grad()
+    def jitter_assignment_metrics(self, context_id: Tensor, primary: Tensor):
+        # Use the same pre-update bias for a separate, clean counterfactual solve.
+        logits = self(context_id).detach()
+        clean_bias = self.batch_bias(logits, starting_bias=self.last_starting_bias)
+        clean_primary = (logits + clean_bias).argmax(dim=1)
+        changed = primary != clean_primary
+
+        bottom = torch.zeros_like(self.traffic_ema, dtype=torch.bool)
+        bottom[self.traffic_ema.topk(self.num_experts // 4, largest=False).indices] = (
+            True
+        )
+        return {
+            "jitter_assignment_flip_rate": changed.float().mean(),
+            "jitter_bottom_quarter_gained_rate": (changed & bottom[primary])
+            .float()
+            .mean(),
+            "jitter_bottom_quarter_lost_rate": (changed & bottom[clean_primary])
+            .float()
+            .mean(),
+        }
 
     def candidates(self, context_id: Tensor, training: bool) -> RouteCandidates:
         raw = self.raw_logits(context_id)

@@ -297,6 +297,69 @@ def test_batch_controller_decays_before_solve_and_scores_candidates_raw(monkeypa
     torch.testing.assert_close(validation.scores, logits.gather(1, ids))
 
 
+def test_balance_jitter_dispatches_with_the_solved_logits_and_keeps_raw_loss(
+    monkeypatch,
+):
+    from model.modules import moe11
+
+    router = JointRouter(
+        0.0,
+        True,
+        11,
+        0xAB005CEF,
+        num_candidates=4,
+        bias_decay=0.95,
+        balance_strength=0.55,
+        balance_jitter=0.02,
+    )
+    prior = torch.linspace(-0.002, 0.002, EXPERTS)
+    router.bias.copy_(prior)
+    starting = moe11.center(prior) * 0.95
+    logits = torch.linspace(0.006, -0.006, EXPERTS).repeat(64, 1).requires_grad_()
+    solved = torch.zeros(EXPERTS)
+    solved[7] = 0.004
+    solved = moe11.center(solved)
+    inputs = []
+
+    def solve(scores, bias, target, strength, maximum, span):
+        assert (strength, maximum, span) == (0.55, 1.0, 0.0)
+        torch.testing.assert_close(bias, starting)
+        assert not scores.requires_grad
+        inputs.append(scores.clone())
+        return solved, target, target
+
+    monkeypatch.setattr(moe11, "gather_and_solve", solve)
+    monkeypatch.setattr(router, "raw_logits", lambda _: logits)
+    contexts = torch.zeros(len(logits), dtype=torch.long)
+    route = router.candidates(contexts, training=True)
+    (perturbed,) = inputs
+    assert (perturbed - logits).abs().max() <= 0.02
+    assert perturbed.unique(dim=0).shape[0] == len(logits)
+    expected_ids = (perturbed + solved).topk(4, dim=1).indices
+    ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
+    torch.testing.assert_close(ids, expected_ids)
+    torch.testing.assert_close(route.scores, logits.gather(1, ids))
+    assert route.scores.requires_grad
+
+    metrics = router.jitter_assignment_metrics(contexts, route.primary)
+    assert len(inputs) == 2
+    torch.testing.assert_close(inputs[1], logits)
+    torch.testing.assert_close(
+        metrics["jitter_assignment_flip_rate"],
+        (route.primary != (logits + solved).argmax(dim=1)).float().mean(),
+    )
+    assert metrics["jitter_assignment_flip_rate"] > 0
+    torch.testing.assert_close(
+        router.candidates(contexts, training=False).primary,
+        router.inference_ids(contexts),
+    )
+    assert len(inputs) == 2
+
+    restored = JointRouter(0.0, True, 0, router.feature_hash)
+    restored.load_state_dict(router.state_dict())
+    assert restored.balance_strength == 0.55 and restored.balance_jitter == 0.02
+
+
 def test_soft2_with_z_loss_learns_to_overcome_a_bias_gap_above_two():
     torch.manual_seed(11)
     router = JointRouter(0.0, False, 11, 0xAB005CEF)

@@ -9,7 +9,7 @@ from test_moe11 import make_batch, make_nnue
 from trainer.engine import SimpleTrainer
 
 
-def ddp_worker(rank, store, checkpoint):
+def ddp_worker(rank, store, checkpoint, balance_jitter):
     torch.set_num_threads(1)
     dist.init_process_group(
         "gloo", init_method=f"file://{store}", rank=rank, world_size=2
@@ -22,6 +22,8 @@ def ddp_worker(rank, store, checkpoint):
                 moe11_exploration=0.0,
                 moe11_bias_decay=0.998,
                 moe11_alpha=3.6,
+                moe_balance_strength=0.55,
+                moe_balance_jitter=balance_jitter,
             )
             optimizer, schedulers = model.configure_optimizers()
             if router_only:
@@ -57,6 +59,8 @@ def ddp_worker(rank, store, checkpoint):
             trainer.optimizer.zero_grad(set_to_none=True)
             outputs = trainer._training_step(batch, record_router_gradients=True)
             outputs["loss"].backward()
+            if balance_jitter:
+                assert 0 <= outputs["routing"]["jitter_assignment_flip_rate"] <= 1
             gradients = outputs["routing_gradients"]
             dist.all_reduce(gradients)
             gradients /= 2
@@ -166,8 +170,13 @@ def ddp_worker(rank, store, checkpoint):
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("balance_jitter", [0.0, 0.02])
 @pytest.mark.skipif(
     not dist.is_gloo_available(), reason="Requires two local Gloo CPU ranks"
 )
-def test_moe11_ddp_static_graph_and_resume(tmp_path):
-    mp.spawn(ddp_worker, args=(tmp_path / "store", tmp_path / "ddp.ckpt"), nprocs=2)
+def test_moe11_ddp_static_graph_and_resume(tmp_path, balance_jitter):
+    mp.spawn(
+        ddp_worker,
+        args=(tmp_path / "store", tmp_path / "ddp.ckpt", balance_jitter),
+        nprocs=2,
+    )

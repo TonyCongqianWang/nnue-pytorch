@@ -73,6 +73,8 @@ class NNUEModel(nn.Module):
                 bias_decay=config.moe11_bias_decay,
                 bias_update_rate=config.moe11_bias_update_rate,
                 balance_power=config.moe_balance_power,
+                balance_strength=config.moe_balance_strength,
+                balance_jitter=config.moe_balance_jitter,
             )
             if config.moe11
             else None

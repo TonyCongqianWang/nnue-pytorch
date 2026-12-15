@@ -6,7 +6,13 @@ import tyro
 from tyro.conf import OmitArgPrefixes
 
 from .modules import FeatureConfig, LayerStacksConfig
-from .modules.moe11 import BALANCE_POWER, EXPERTS, SUPPORTED_EXPERT_COUNTS
+from .modules.moe11 import (
+    BALANCE_MAX_STRENGTH,
+    BALANCE_POWER,
+    BALANCE_STRENGTH,
+    EXPERTS,
+    SUPPORTED_EXPERT_COUNTS,
+)
 from .optimizers import OptimizerConfig
 from .quantize import QuantizationConfig
 
@@ -81,6 +87,10 @@ class ModelConfig(LayerStacksConfig):
         bool, tyro.conf.arg(name="moe-balance", aliases=("--moe11-balance",))
     ] = True
     """Solve a detached dispatch bias on each training batch."""
+    moe_balance_strength: float = BALANCE_STRENGTH
+    """Lower bound on the batch controller's shrinkage toward the power-law target."""
+    moe_balance_jitter: float = 0.0
+    """Uniform jitter half-width per training position and expert, in score units."""
     moe_balance_power: float = BALANCE_POWER
     """Exponent applied to the one-based expert rank to set target traffic."""
     moe11_probe_seed: Annotated[
@@ -105,6 +115,14 @@ class ModelConfig(LayerStacksConfig):
             raise ValueError("MOE11 bias decay must be between zero and one")
         if not 0.0 <= self.moe11_bias_update_rate <= 1.0:
             raise ValueError("MOE11 bias update rate must be between zero and one")
+        if not 0 <= self.moe_balance_strength <= BALANCE_MAX_STRENGTH:
+            raise ValueError("MoE balance strength must be between zero and one")
+        if not math.isfinite(self.moe_balance_jitter) or self.moe_balance_jitter < 0:
+            raise ValueError("MoE balance jitter must be finite and nonnegative")
+        if self.moe_balance_jitter and (
+            not self.moe11_balance or self.moe11_dispatch != "batch"
+        ):
+            raise ValueError("MoE balance jitter requires batch balancing")
         if not math.isfinite(self.moe_balance_power) or self.moe_balance_power > 0:
             raise ValueError("MoE balance power must be finite and nonpositive")
         if self.ls_remap_data or self.ls_remap_table:

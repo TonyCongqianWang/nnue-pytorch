@@ -107,6 +107,7 @@ class JointRouter(nn.Module):
         balance_power: float = BALANCE_POWER,
         balance_strength: float = BALANCE_STRENGTH,
         balance_jitter: float = 0.0,
+        balance_jitter_distribution: str = "uniform",
     ):
         super().__init__()
         if num_experts not in SUPPORTED_EXPERT_COUNTS:
@@ -115,6 +116,7 @@ class JointRouter(nn.Module):
         self.balance = balance
         self.balance_strength = balance_strength
         self.balance_jitter = balance_jitter
+        self.balance_jitter_distribution = balance_jitter_distribution
         self.dispatch_policy = dispatch_policy
         self.score_range = score_range
         self.bias_span = bias_span
@@ -196,6 +198,8 @@ class JointRouter(nn.Module):
             self.balance_strength = BALANCE_STRENGTH
         if not hasattr(self, "balance_jitter"):
             self.balance_jitter = 0.0
+        if not hasattr(self, "balance_jitter_distribution"):
+            self.balance_jitter_distribution = "uniform"
         if not hasattr(self, "last_starting_bias"):
             self._init_bias_diagnostics()
 
@@ -214,6 +218,7 @@ class JointRouter(nn.Module):
             "bias_update_rate": self.bias_update_rate,
             "balance_strength": self.balance_strength,
             "balance_jitter": self.balance_jitter,
+            "balance_jitter_distribution": self.balance_jitter_distribution,
         }
 
     def set_extra_state(self, state):
@@ -231,6 +236,9 @@ class JointRouter(nn.Module):
         self.bias_update_rate = state.get("bias_update_rate", 0.1)
         self.balance_strength = state.get("balance_strength", BALANCE_STRENGTH)
         self.balance_jitter = state.get("balance_jitter", 0.0)
+        self.balance_jitter_distribution = state.get(
+            "balance_jitter_distribution", "uniform"
+        )
 
     def _load_from_state_dict(self, *args, **kwargs):
         super()._load_from_state_dict(*args, **kwargs)
@@ -308,13 +316,14 @@ class JointRouter(nn.Module):
                 + rank
             )
             generator = torch.Generator(device=logits.device).manual_seed(seed % 2**64)
-            dispatch_logits = (
-                torch.empty_like(logits)
-                .uniform_(
+            noise = torch.empty_like(logits)
+            if self.balance_jitter_distribution == "gaussian":
+                noise.normal_(std=self.balance_jitter, generator=generator)
+            else:
+                noise.uniform_(
                     -self.balance_jitter, self.balance_jitter, generator=generator
                 )
-                .add_(logits)
-            )
+            dispatch_logits = noise.add_(logits)
         solved = (
             self.batch_bias(dispatch_logits, record=True)
             if training and self.balance

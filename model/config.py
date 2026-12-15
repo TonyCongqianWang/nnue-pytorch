@@ -90,7 +90,9 @@ class ModelConfig(LayerStacksConfig):
     moe_balance_strength: float = BALANCE_STRENGTH
     """Lower bound on the batch controller's shrinkage toward the power-law target."""
     moe_balance_jitter: float = 0.0
-    """Uniform jitter half-width per training position and expert, in score units."""
+    """Jitter scale per training position and expert, in score units. Zero disables it."""
+    moe_balance_jitter_distribution: Literal["uniform", "gaussian"] = "uniform"
+    """Uniform uses the scale as its half-width. Gaussian uses it as its standard deviation."""
     moe_balance_power: float = BALANCE_POWER
     """Exponent applied to the one-based expert rank to set target traffic."""
     moe11_probe_seed: Annotated[

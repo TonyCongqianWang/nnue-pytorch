@@ -75,6 +75,7 @@ class NNUEModel(nn.Module):
                 balance_power=config.moe_balance_power,
                 balance_strength=config.moe_balance_strength,
                 balance_jitter=config.moe_balance_jitter,
+                balance_jitter_distribution=config.moe_balance_jitter_distribution,
             )
             if config.moe11
             else None

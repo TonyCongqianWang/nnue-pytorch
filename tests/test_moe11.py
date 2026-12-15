@@ -297,8 +297,13 @@ def test_batch_controller_decays_before_solve_and_scores_candidates_raw(monkeypa
     torch.testing.assert_close(validation.scores, logits.gather(1, ids))
 
 
+@pytest.mark.parametrize(
+    "distribution, scale", [("uniform", 0.02), ("gaussian", 0.004)]
+)
 def test_balance_jitter_dispatches_with_the_solved_logits_and_keeps_raw_loss(
     monkeypatch,
+    distribution,
+    scale,
 ):
     from model.modules import moe11
 
@@ -310,7 +315,8 @@ def test_balance_jitter_dispatches_with_the_solved_logits_and_keeps_raw_loss(
         num_candidates=4,
         bias_decay=0.95,
         balance_strength=0.55,
-        balance_jitter=0.02,
+        balance_jitter=scale,
+        balance_jitter_distribution=distribution,
     )
     prior = torch.linspace(-0.002, 0.002, EXPERTS)
     router.bias.copy_(prior)
@@ -333,7 +339,14 @@ def test_balance_jitter_dispatches_with_the_solved_logits_and_keeps_raw_loss(
     contexts = torch.zeros(len(logits), dtype=torch.long)
     route = router.candidates(contexts, training=True)
     (perturbed,) = inputs
-    assert (perturbed - logits).abs().max() <= 0.02
+    noise = perturbed - logits
+    if distribution == "uniform":
+        assert noise.abs().max() <= scale
+    else:
+        torch.testing.assert_close(
+            noise.std(), noise.new_tensor(scale), rtol=0.05, atol=0
+        )
+        assert noise.abs().max() > 3 * scale
     assert perturbed.unique(dim=0).shape[0] == len(logits)
     expected_ids = (perturbed + solved).topk(4, dim=1).indices
     ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
@@ -357,7 +370,8 @@ def test_balance_jitter_dispatches_with_the_solved_logits_and_keeps_raw_loss(
 
     restored = JointRouter(0.0, True, 0, router.feature_hash)
     restored.load_state_dict(router.state_dict())
-    assert restored.balance_strength == 0.55 and restored.balance_jitter == 0.02
+    assert restored.balance_strength == 0.55 and restored.balance_jitter == scale
+    assert restored.balance_jitter_distribution == distribution
 
 
 def test_soft2_with_z_loss_learns_to_overcome_a_bias_gap_above_two():

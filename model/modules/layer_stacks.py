@@ -6,7 +6,7 @@ from torch import nn
 from ..quantize import QuantizationManager
 from .config import LayerStacksConfig
 from .stack_table import table_from_str
-from .stacked_linear import FactorizedStackedLinear, StackedLinear
+from .stacked_linear import FactorizedStackedLinear, PackedStackRows, StackedLinear
 
 # Number of states of each layer-stack key (see LayerStacksConfig.ls_keys)
 STACK_KEY_STATES = {"piececount": 8, "queen": 4, "pawnhalf": 3, "manyoffi": 2}
@@ -102,7 +102,19 @@ class LayerStacks(nn.Module):
         fake_quantize_weights: bool = True,
         prepared: tuple = (None, None, None),
     ):
-        l1c_ = self.l1(x, ls_indices, fake_quantize_weights, prepared[0])
+        routing = None
+        if (
+            self.count in (64, 128)
+            and x.is_cuda
+            and x.dtype == torch.float32
+            and not torch.is_autocast_enabled()
+            and x.shape[0] > 0
+            and torch.compiler.is_compiling()
+        ):
+            routing = PackedStackRows.from_indices(ls_indices, self.count)
+            x = routing.pack(x)
+
+        l1c_ = self.l1(x, ls_indices, fake_quantize_weights, prepared[0], routing)
 
         # Extract the short-path skip connection before fake quantization
         l1x_out = l1c_[:, -2].view(-1, 1) - l1c_[:, -1].view(-1, 1)
@@ -120,7 +132,7 @@ class LayerStacks(nn.Module):
         l1x_ = torch.cat([l1_sqr, l1x_], dim=1)
         l1x_ = self.quantization.clip_ls_act(l1x_)
 
-        l2c_ = self.l2(l1x_, ls_indices, fake_quantize_weights, prepared[1])
+        l2c_ = self.l2(l1x_, ls_indices, fake_quantize_weights, prepared[1], routing)
         l2x_ = l2c_
 
         l2_sqr = torch.pow(l2x_, 2.0)
@@ -137,7 +149,9 @@ class LayerStacks(nn.Module):
 
         l3_input = torch.cat([l1x_, l2x_], dim=1)
 
-        l3c_ = self.output(l3_input, ls_indices, fake_quantize_weights, prepared[2])
+        l3c_ = self.output(
+            l3_input, ls_indices, fake_quantize_weights, prepared[2], routing
+        )
 
         if fake_quantize_acts:
             l1x_out = self.quantization.fake_quantize_skip_act(l1x_out)
@@ -149,6 +163,8 @@ class LayerStacks(nn.Module):
         assert l3x_.shape[1] == 1, (
             f"Expected output shape (batch_size, 1), got {l3x_.shape}"
         )
+        if routing is not None:
+            l3x_ = l3x_.index_select(0, routing.positions)
         return l3x_
 
     @staticmethod

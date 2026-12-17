@@ -1,3 +1,5 @@
+from typing import NamedTuple
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -14,6 +16,38 @@ except (ImportError, OSError, RuntimeError):
 
     def grouped_l1_preferred(count) -> bool:
         return False
+
+
+class PackedStackRows(NamedTuple):
+    positions: torch.Tensor
+    tile_stacks: torch.Tensor
+    tile_size: int
+
+    @staticmethod
+    def from_indices(indices: torch.Tensor, count: int) -> "PackedStackRows":
+        """Group rows once, padding each expert to a whole number of BMM tiles."""
+        indices = indices.reshape(-1).long()
+        batch = len(indices)
+        tile_size = min(32, batch)
+        sorted_ids, order = indices.sort()
+        counts = torch.zeros(count, dtype=torch.int32, device=indices.device)
+        counts.scatter_add_(0, indices, torch.ones_like(indices, dtype=torch.int32))
+        tiles = (counts + tile_size - 1) // tile_size
+        ends = tiles.cumsum(0, dtype=torch.int32)
+        padding = tiles * tile_size - counts
+        before = padding.cumsum(0, dtype=torch.int32) - padding
+        packed = torch.arange(batch, device=indices.device) + before[sorted_ids]
+        positions = torch.empty_like(order).scatter_(0, order, packed)
+
+        # Static upper bound avoids synchronizing the device to read the tile count.
+        capacity = (batch + tile_size - 1) // tile_size + min(count, batch) - 1
+        slots = torch.arange(capacity, dtype=torch.int32, device=indices.device)
+        tile_stacks = torch.searchsorted(ends, slots, right=True).clamp_max(count - 1)
+        return PackedStackRows(positions, tile_stacks, tile_size)
+
+    def pack(self, x: torch.Tensor) -> torch.Tensor:
+        capacity = self.tile_stacks.numel() * self.tile_size
+        return x.new_zeros((capacity, x.shape[1])).index_copy_(0, self.positions, x)
 
 
 class StackedLinear(nn.Module):
@@ -127,10 +161,22 @@ class StackedLinear(nn.Module):
         ls_indices: torch.Tensor,
         fake_quantize_weights: bool = False,
         prepared: tuple[torch.Tensor, torch.Tensor] | None = None,
+        routing: PackedStackRows | None = None,
     ) -> torch.Tensor:
         weight, bias = (
             self.prepare(fake_quantize_weights) if prepared is None else prepared
         )
+
+        if routing is not None:
+            weights = weight.reshape(self.count, self.out_features, self.in_features)
+            tile_weights = weights.index_select(0, routing.tile_stacks)
+            tile_bias = bias.view(self.count, 1, self.out_features).index_select(
+                0, routing.tile_stacks
+            )
+            inputs = x.view(-1, routing.tile_size, self.in_features)
+            return torch.baddbmm(
+                tile_bias, inputs, tile_weights.transpose(1, 2)
+            ).flatten(0, 1)
 
         if grouped_l1_preferred(self.count) and grouped_l1_applicable(
             x, weight, bias, self.count

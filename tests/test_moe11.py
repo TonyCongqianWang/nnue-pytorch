@@ -894,6 +894,34 @@ def test_router_only_uniform_probe_excludes_ranked_four_and_replays():
     assert torch.equal(router.select(logits, training=True)[0], explored)
 
 
+def test_flat_targets_and_eval_only_bias():
+    router = make_nnue(
+        moe_eval_only_bias=True,
+        moe11_bias_update_rate=0.1,
+        moe_balance_strength=0.8,
+        moe_balance_max_strength=0.8,
+    ).model.router
+    logits = torch.randn(256, EXPERTS)
+    router.bias.copy_(torch.linspace(-1, 1, EXPERTS))
+    for _ in range(2):
+        prior = router.bias.clone()
+        ids, solved, *_ = router.select(logits, training=True)
+        assert not router.last_starting_bias.any()
+        baseline = logits.argmax(1).bincount(minlength=EXPERTS) / len(logits)
+        torch.testing.assert_close(
+            router.last_requested_traffic, 0.2 * baseline + 0.8 * router.rank_target
+        )
+        torch.testing.assert_close(ids[:, 0], (logits + solved).argmax(1))
+        torch.testing.assert_close(router.bias, 0.9 * prior + 0.1 * solved)
+
+    resumed = make_nnue().model.router
+    resumed.load_state_dict(router.state_dict())
+    assert resumed.eval_only_bias and resumed.balance_max_strength == 0.8
+    eval_ids, *_ = resumed.select(logits, training=False)
+    torch.testing.assert_close(eval_ids[:, 0], (logits + router.bias).argmax(1))
+    torch.testing.assert_close(resumed.bias, router.bias)
+
+
 def test_persistent_bias_update_rate_is_applied_and_restored(monkeypatch):
     nnue = make_nnue(moe11_bias_decay=0.98, moe11_bias_update_rate=0.05)
     router = nnue.model.router

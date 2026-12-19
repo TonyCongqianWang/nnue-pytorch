@@ -106,6 +106,8 @@ class JointRouter(nn.Module):
         bias_update_rate: float = 0.1,
         balance_power: float = BALANCE_POWER,
         balance_strength: float = BALANCE_STRENGTH,
+        balance_max_strength: float = BALANCE_MAX_STRENGTH,
+        eval_only_bias: bool = False,
         balance_jitter: float = 0.0,
         balance_jitter_distribution: str = "uniform",
     ):
@@ -115,6 +117,8 @@ class JointRouter(nn.Module):
         self.exploration = exploration
         self.balance = balance
         self.balance_strength = balance_strength
+        self.balance_max_strength = balance_max_strength
+        self.eval_only_bias = eval_only_bias
         self.balance_jitter = balance_jitter
         self.balance_jitter_distribution = balance_jitter_distribution
         self.dispatch_policy = dispatch_policy
@@ -196,6 +200,10 @@ class JointRouter(nn.Module):
             self.bias_decay = 1.0
         if not hasattr(self, "balance_strength"):
             self.balance_strength = BALANCE_STRENGTH
+        if not hasattr(self, "balance_max_strength"):
+            self.balance_max_strength = BALANCE_MAX_STRENGTH
+        if not hasattr(self, "eval_only_bias"):
+            self.eval_only_bias = False
         if not hasattr(self, "balance_jitter"):
             self.balance_jitter = 0.0
         if not hasattr(self, "balance_jitter_distribution"):
@@ -217,6 +225,8 @@ class JointRouter(nn.Module):
             "bias_decay": self.bias_decay,
             "bias_update_rate": self.bias_update_rate,
             "balance_strength": self.balance_strength,
+            "balance_max_strength": self.balance_max_strength,
+            "eval_only_bias": self.eval_only_bias,
             "balance_jitter": self.balance_jitter,
             "balance_jitter_distribution": self.balance_jitter_distribution,
         }
@@ -235,6 +245,10 @@ class JointRouter(nn.Module):
         self.bias_decay = state.get("bias_decay", 1.0)
         self.bias_update_rate = state.get("bias_update_rate", 0.1)
         self.balance_strength = state.get("balance_strength", BALANCE_STRENGTH)
+        self.balance_max_strength = state.get(
+            "balance_max_strength", BALANCE_MAX_STRENGTH
+        )
+        self.eval_only_bias = state.get("eval_only_bias", False)
         self.balance_jitter = state.get("balance_jitter", 0.0)
         self.balance_jitter_distribution = state.get(
             "balance_jitter_distribution", "uniform"
@@ -274,6 +288,8 @@ class JointRouter(nn.Module):
         return (self(context_id) + center(self.bias.detach())).argmax(dim=-1)
 
     def starting_bias(self) -> Tensor:
+        if self.eval_only_bias:
+            return torch.zeros_like(self.bias)
         return center(self.bias.detach()) * self.bias_decay
 
     @torch.no_grad()
@@ -292,7 +308,7 @@ class JointRouter(nn.Module):
             persistent,
             self.rank_target,
             self.balance_strength,
-            BALANCE_MAX_STRENGTH,
+            self.balance_max_strength,
             self.bias_span,
         )
         if record:
@@ -389,7 +405,8 @@ class JointRouter(nn.Module):
             self.last_dispatch_bias.copy_(dispatch)
             self.last_starting_bias.copy_(persistent)
             self.last_solved_bias.copy_(solved)
-            self.bias.copy_(center(persistent.lerp(solved, self.bias_update_rate)))
+            history = self.bias if self.eval_only_bias else persistent
+            self.bias.copy_(center(history.lerp(solved, self.bias_update_rate)))
             self.probe_step += 1
         forced = primary != logits.argmax(dim=1)
         disagreement = (

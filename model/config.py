@@ -89,6 +89,10 @@ class ModelConfig(LayerStacksConfig):
     """Solve a detached dispatch bias on each training batch."""
     moe_balance_strength: float = BALANCE_STRENGTH
     """Lower bound on the batch controller's shrinkage toward the power-law target."""
+    moe_balance_max_strength: float = BALANCE_MAX_STRENGTH
+    """Upper bound on recovery. Set equal to the lower bound for flat shrinkage."""
+    moe_eval_only_bias: bool = False
+    """Keep the bias EMA for validation and export, starting each training solve at zero."""
     moe_balance_jitter: float = 0.0
     """Jitter scale per training position and expert, in score units. Zero disables it."""
     moe_balance_jitter_distribution: Literal["uniform", "gaussian"] = "uniform"
@@ -119,6 +123,12 @@ class ModelConfig(LayerStacksConfig):
             raise ValueError("MOE11 bias update rate must be between zero and one")
         if not 0 <= self.moe_balance_strength <= BALANCE_MAX_STRENGTH:
             raise ValueError("MoE balance strength must be between zero and one")
+        if not self.moe_balance_strength <= self.moe_balance_max_strength <= 1:
+            raise ValueError("MoE maximum strength must be between strength and one")
+        if self.moe_eval_only_bias and (
+            not self.moe11_balance or self.moe11_dispatch != "batch"
+        ):
+            raise ValueError("Evaluation-only bias requires batch balancing")
         if not math.isfinite(self.moe_balance_jitter) or self.moe_balance_jitter < 0:
             raise ValueError("MoE balance jitter must be finite and nonnegative")
         if self.moe_balance_jitter and (

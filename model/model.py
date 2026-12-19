@@ -74,6 +74,8 @@ class NNUEModel(nn.Module):
                 bias_update_rate=config.moe11_bias_update_rate,
                 balance_power=config.moe_balance_power,
                 balance_strength=config.moe_balance_strength,
+                balance_max_strength=config.moe_balance_max_strength,
+                eval_only_bias=config.moe_eval_only_bias,
                 balance_jitter=config.moe_balance_jitter,
                 balance_jitter_distribution=config.moe_balance_jitter_distribution,
             )

@@ -300,7 +300,7 @@ def test_batch_controller_decays_before_solve_and_scores_candidates_raw(monkeypa
 @pytest.mark.parametrize(
     "distribution, scale", [("uniform", 0.02), ("gaussian", 0.004)]
 )
-def test_balance_jitter_dispatches_with_the_solved_logits_and_keeps_raw_loss(
+def test_balance_jitter_shares_noise_with_routing_loss_only(
     monkeypatch,
     distribution,
     scale,
@@ -351,8 +351,15 @@ def test_balance_jitter_dispatches_with_the_solved_logits_and_keeps_raw_loss(
     expected_ids = (perturbed + solved).topk(4, dim=1).indices
     ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
     torch.testing.assert_close(ids, expected_ids)
-    torch.testing.assert_close(route.scores, logits.gather(1, ids))
-    assert route.scores.requires_grad
+    torch.testing.assert_close(route.scores, perturbed.gather(1, ids))
+    torch.testing.assert_close(route.z_loss, moe11.router_z_loss(logits))
+    route.scores.sum().backward()
+    torch.testing.assert_close(
+        logits.grad, torch.zeros_like(logits).scatter_(1, ids, 1.0)
+    )
+    validation = router.candidates(contexts, training=False)
+    val_ids = torch.cat((validation.primary[:, None], validation.challengers), dim=1)
+    torch.testing.assert_close(validation.scores, logits.gather(1, val_ids))
 
     metrics = router.jitter_assignment_metrics(contexts, route.primary)
     assert len(inputs) == 2
@@ -641,9 +648,9 @@ def test_full_probe_reference_coverage_and_gradient_isolation(qat, candidates):
     original_select = model.router.select
 
     def alternate(logits, training):
-        ids, bias, forced, disagreement = original_select(logits, training)
+        ids, *rest = original_select(logits, training)
         ids[:, 1] = (ids[:, 0] + 1) % EXPERTS
-        return ids, bias, forced, disagreement
+        return ids, *rest
 
     model.router.select = alternate
     after = model(*args, probe=True)
@@ -943,9 +950,30 @@ def test_persistent_bias_update_rate_is_applied_and_restored(monkeypatch):
     assert resumed.bias_update_rate == 0.1
 
 
-def test_compile_parity_and_static_tensor_payload():
+def test_unbiased_lut_ignores_eval_bias(monkeypatch):
+    from model.modules import moe11
+
+    monkeypatch.setattr(moe11, "CONTEXTS", 17)
+    router = JointRouter(0.0, True, 11, 0xAB005CEF)
+    router.bias[7] = 100
+    router.bias[0] = -100
+    monkeypatch.setattr(
+        router, "raw_logits", lambda ids: torch.zeros(len(ids), EXPERTS)
+    )
+    assert router.lookup_table(5, unbiased=True).eq(0).all()
+    assert router.lookup_table(5).eq(7).all()
+
+
+@pytest.mark.parametrize("jitter", [0.0, 0.0004])
+def test_compile_parity_and_static_tensor_payload(jitter):
     torch.manual_seed(14)
-    eager = make_nnue(moe11_candidates=4, moe11_exploration=0.0, moe11_probe_chunk=11)
+    eager = make_nnue(
+        moe11_candidates=4,
+        moe11_exploration=0.0,
+        moe11_probe_chunk=11,
+        moe_balance_jitter=jitter,
+        moe_balance_jitter_distribution="gaussian",
+    )
     compiled = copy.deepcopy(eager)
     compiled.model = torch.compile(compiled.model, backend="aot_eager")
     compiled.enable_compiled_loss()

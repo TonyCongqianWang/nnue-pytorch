@@ -695,6 +695,11 @@ class NNUE(nn.Module):
         raw = router.raw_logits(contexts, parameters)
         ids = torch.cat((route.primary[:, None], route.challengers), dim=1)
         candidate_scores = raw.gather(1, ids)
+        if router.balance_jitter:
+            # Replay the original noisy scores through the detached parameter copy.
+            candidate_scores = route.scores.detach() + (
+                candidate_scores - candidate_scores.detach()
+            )
         routing, probabilities = soft_route_loss(
             candidate_scores,
             costs[:, :1],

@@ -321,6 +321,7 @@ class JointRouter(nn.Module):
     def select(self, logits: Tensor, training: bool):
         persistent = self.starting_bias() if training else center(self.bias)
         dispatch_logits = logits
+        noise = None
         if training and self.balance_jitter:
             rank = (
                 dist.get_rank() if dist.is_available() and dist.is_initialized() else 0
@@ -339,7 +340,7 @@ class JointRouter(nn.Module):
                 noise.uniform_(
                     -self.balance_jitter, self.balance_jitter, generator=generator
                 )
-            dispatch_logits = noise.add_(logits)
+            dispatch_logits = logits + noise
         solved = (
             self.batch_bias(dispatch_logits, record=True)
             if training and self.balance
@@ -412,12 +413,9 @@ class JointRouter(nn.Module):
         disagreement = (
             logits + (persistent if training else self.last_dispatch_bias)
         ).argmax(dim=1) != primary
-        return (
-            torch.cat((primary[:, None], challengers), dim=1),
-            dispatch,
-            forced,
-            disagreement,
-        )
+        ids = torch.cat((primary[:, None], challengers), dim=1)
+        selected_noise = noise.gather(1, ids) if noise is not None else None
+        return ids, dispatch, forced, disagreement, selected_noise
 
     @torch.no_grad()
     def jitter_assignment_metrics(self, context_id: Tensor, primary: Tensor):
@@ -444,8 +442,11 @@ class JointRouter(nn.Module):
     def candidates(self, context_id: Tensor, training: bool) -> RouteCandidates:
         raw = self.raw_logits(context_id)
         logits = self.dispatch_logits(raw)
-        ids, _, forced, disagreement = self.select(logits.detach(), training)
+        ids, _, forced, disagreement, noise = self.select(logits.detach(), training)
         selected_scores = raw.gather(1, ids)
+        if noise is not None:
+            # Reuse the dispatch draw for soft routing and recovery, without bias.
+            selected_scores = selected_scores + noise
         detached = raw.detach()
         span = (detached.amax(dim=-1) - detached.amin(dim=-1)).mean()
         return RouteCandidates(
@@ -459,12 +460,14 @@ class JointRouter(nn.Module):
         )
 
     @torch.no_grad()
-    def lookup_table(self, chunk_size: int = 8192) -> Tensor:
+    def lookup_table(self, chunk_size: int = 8192, *, unbiased: bool = False) -> Tensor:
         # Build from the current weights and frozen bias on every export.
         device = self.bias.device
         table = torch.empty(CONTEXTS, dtype=torch.uint8, device=device)
         for start in range(0, CONTEXTS, chunk_size):
             end = min(start + chunk_size, CONTEXTS)
             ids = torch.arange(start, end, device=device)
-            table[start:end] = self.inference_ids(ids)
+            table[start:end] = (
+                self(ids).argmax(dim=-1) if unbiased else self.inference_ids(ids)
+            )
         return table

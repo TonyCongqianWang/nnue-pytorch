@@ -1,3 +1,4 @@
+import base64
 import csv
 import json
 
@@ -57,7 +58,9 @@ def test_validation_regret_and_final_summary(tmp_path, monkeypatch, capsys):
     }
 
     diagnostic_lut = torch.tensor([0, 0, 1, 2, 2, 2], dtype=torch.uint8)
-    monkeypatch.setattr(router, "lookup_table", lambda: diagnostic_lut)
+    monkeypatch.setattr(
+        router, "lookup_table", lambda *, unbiased=False: diagnostic_lut + int(unbiased)
+    )
     primary = router.inference_ids(batch[-1])
     expected = torch.stack(
         [
@@ -104,6 +107,11 @@ def test_validation_regret_and_final_summary(tmp_path, monkeypatch, capsys):
     diagnostics.write_settings({"dispatch": "batch"})
     assert json.loads(settings_path.read_text()) == settings
     diagnostics.finish(2, 20)
+    alternate = json.loads(settings_path.read_text())["unbiased_lut"]
+    assert alternate["changed_contexts"] == len(diagnostic_lut)
+    assert base64.b64decode(alternate["expert_ids_uint8_base64"]) == bytes(
+        (diagnostic_lut + 1).tolist()
+    )
     summary = capsys.readouterr().out
     assert "[MOE11 final routing] epoch=2 step=20 scope=scheduled n=19" in summary
     profile = (tmp_path / "routing-profile.txt").read_text()

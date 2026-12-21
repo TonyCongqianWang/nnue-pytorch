@@ -1,5 +1,6 @@
 """Compact routing diagnostics that can be retrieved without a checkpoint."""
 
+import base64
 import csv
 import json
 import math
@@ -287,7 +288,10 @@ class RoutingDiagnostics:
                 flush=True,
             )
         print_gap_loss_summary(
-            "training log batches (raw scores)", train_gap_loss.cpu()
+            "training log batches (raw + jitter)"
+            if self.router.balance_jitter
+            else "training log batches (raw scores)",
+            train_gap_loss.cpu(),
         )
         print_gap_loss_summary("validation (raw scores)", self.val_gap_loss.cpu())
         if "kl_overlooked_win_rate" in metrics:
@@ -490,6 +494,19 @@ class RoutingDiagnostics:
         ema = self.router.traffic_ema.tolist()
         bias = self.router.bias.tolist()
         lut = self.router.lookup_table().cpu()
+        # Ship the alternate LUT alongside existing diagnostics, without duplicating weights.
+        raw_lut = self.router.lookup_table(unbiased=True).cpu()
+        settings = self._read_settings()
+        settings["unbiased_lut"] = {
+            "epoch": epoch,
+            "step": step,
+            "contexts": raw_lut.numel(),
+            "changed_contexts": int((raw_lut != lut).sum()),
+            "expert_ids_uint8_base64": base64.b64encode(
+                raw_lut.numpy().tobytes()
+            ).decode("ascii"),
+        }
+        self._write_settings(settings)
         # Count on the host once instead of contending on CUDA bins.
         lut_counts = lut.long().bincount(minlength=len(primary)).tolist()
 

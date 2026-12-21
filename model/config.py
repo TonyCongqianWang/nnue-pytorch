@@ -94,7 +94,7 @@ class ModelConfig(LayerStacksConfig):
     moe_eval_only_bias: bool = False
     """Keep the bias EMA for validation and export, starting each training solve at zero."""
     moe_balance_jitter: float = 0.0
-    """Jitter scale per training position and expert, in score units. Zero disables it."""
+    """Shared jitter scale for training dispatch and routing loss. Zero disables it."""
     moe_balance_jitter_distribution: Literal["uniform", "gaussian"] = "uniform"
     """Uniform uses the scale as its half-width. Gaussian uses it as its standard deviation."""
     moe_balance_power: float = BALANCE_POWER

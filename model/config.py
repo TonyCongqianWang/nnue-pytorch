@@ -93,6 +93,8 @@ class ModelConfig(LayerStacksConfig):
     """Upper bound on recovery. Set equal to the lower bound for flat shrinkage."""
     moe_eval_only_bias: bool = False
     """Keep the bias EMA for validation and export, starting each training solve at zero."""
+    moe_compare_bias_multiplier: float | None = None
+    """Also validate and export a second LUT using this fraction of the frozen bias."""
     moe_balance_jitter: float = 0.0
     """Shared jitter scale for training dispatch and routing loss. Zero disables it."""
     moe_balance_jitter_distribution: Literal["uniform", "gaussian"] = "uniform"
@@ -125,6 +127,10 @@ class ModelConfig(LayerStacksConfig):
             raise ValueError("MoE balance strength must be between zero and one")
         if not self.moe_balance_strength <= self.moe_balance_max_strength <= 1:
             raise ValueError("MoE maximum strength must be between strength and one")
+        if self.moe_compare_bias_multiplier is not None and not (
+            0 <= self.moe_compare_bias_multiplier <= 1
+        ):
+            raise ValueError("Comparison bias multiplier must be between zero and one")
         if self.moe_eval_only_bias and (
             not self.moe11_balance or self.moe11_dispatch != "batch"
         ):

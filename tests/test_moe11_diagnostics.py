@@ -139,3 +139,59 @@ def test_validation_regret_and_final_summary(tmp_path, monkeypatch, capsys):
         table = list(csv.DictReader(f))
     assert all(row["validation_scope"] == "unavailable" for row in table)
     assert all(row["val_primary_count"] == "" for row in table)
+
+
+@torch.no_grad()
+def test_bias_comparison_uses_same_lambda_and_leaves_controller_unchanged(
+    tmp_path, monkeypatch
+):
+    from model.modules import moe11
+    from model.nnue import calculate_sf_loss
+
+    torch.manual_seed(33)
+    nnue = make_nnue(
+        moe_compare_bias_multiplier=0.5, moe11_candidates=4, moe11_exploration=0.0
+    ).eval()
+    router = nnue.model.router
+    batch = make_batch()
+
+    def logits(ids):
+        x = torch.zeros(len(ids), 64)
+        x[:, 0] = 0.75
+        return x
+
+    monkeypatch.setattr(router, "raw_logits", logits)
+    router.bias[1] = 1
+    original = router.bias.clone()
+    assert router.candidates(batch[-1], True).comparison_id is None
+    router.bias.copy_(original)
+    diagnostics = RoutingDiagnostics(router, tmp_path, rank=0, world_size=1)
+    diagnostics.start_validation()
+    out = nnue.val_step(batch, 1, 10)
+    metrics = out["routing"]
+    counts = out["routing_traffic"][0]
+    assert counts[:2, 1].sum() == counts[3, 0] == len(batch[-1])
+    assert metrics["comparison_switch_rate"] == 1
+    flags = nnue.quantization_flags(10)
+    ft = nnue.model.forward_ft(*batch[:4], *flags)
+    alt = nnue.model.whole_stack(ft, torch.zeros_like(batch[-1]), *flags)
+    expected = calculate_sf_loss(
+        alt * nnue.model.quantization.nnue2score,
+        batch[5],
+        batch[4],
+        nnue.config.loss_params,
+        nnue.current_lambda,
+    )
+    torch.testing.assert_close(metrics["comparison_loss"], expected)
+    diagnostics.observe_validation(out["routing_traffic"], out["routing_gap_loss"])
+    diagnostics.end_validation(1, 10, "scheduled", metrics)
+    monkeypatch.setattr(moe11, "CONTEXTS", 10)
+    diagnostics.finish(1, 10)
+    settings = json.loads(diagnostics.settings_path.read_text())
+    assert settings["validation_bias_history"][0]["experts"][0][
+        "comparison_primary_count"
+    ] == len(batch[-1])
+    lut = settings["comparison_lut"]
+    assert lut["changed_contexts"] == 10
+    assert base64.b64decode(lut["expert_ids_uint8_base64"]) == bytes(10)
+    torch.testing.assert_close(router.bias, original)

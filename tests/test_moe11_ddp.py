@@ -25,6 +25,7 @@ def ddp_worker(rank, store, checkpoint, balance_jitter, distribution):
                 moe_balance_strength=0.55,
                 moe_balance_jitter=balance_jitter,
                 moe_balance_jitter_distribution=distribution,
+                moe_compare_bias_multiplier=0.5,
             )
             optimizer, schedulers = model.configure_optimizers()
             if router_only:
@@ -128,6 +129,7 @@ def ddp_worker(rank, store, checkpoint, balance_jitter, distribution):
         assert scope == "scheduled"
         torch.testing.assert_close(observed[:2], expected)
         assert observed[2].sum() == 3 * expected.sum()
+        assert observed[3].sum() == expected.sum()
         assert expected.sum() == 46
         assert (regret[1] > 0).sum() == (expected.sum(dim=0) > 0).sum()
         torch.testing.assert_close(exposure, resumed_router.primary_counts)

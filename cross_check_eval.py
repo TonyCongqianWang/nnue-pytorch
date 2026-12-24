@@ -34,6 +34,9 @@ class CrossCheckConfig:
     checkpoint: str | None = None
     """Optional checkpoint (used instead of nnue for local eval)."""
 
+    eval_bias_multiplier: float = 1.0
+    """Scale the checkpoint router bias for a comparison network."""
+
     device: str = "cuda"
     """Device for the NNUE model."""
 
@@ -469,6 +472,15 @@ def main():
         ckpt.eval()
         # --checkpoint - returns a plain NNUE wrapping a NNUEModel
         ckpt_model = ckpt.model
+        if cross_check_config.eval_bias_multiplier != 1.0:
+            if (
+                ckpt_model.router is None
+                or not 0 <= cross_check_config.eval_bias_multiplier <= 1
+            ):
+                raise ValueError(
+                    "Bias comparison requires an MoE checkpoint and a multiplier in [0, 1]"
+                )
+            ckpt_model.router.bias.mul_(cross_check_config.eval_bias_multiplier)
 
     temp_net_path = None
     try:

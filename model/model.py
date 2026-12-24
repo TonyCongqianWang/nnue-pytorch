@@ -21,6 +21,7 @@ class CandidatePredictions(NamedTuple):
     primary: torch.Tensor
     challengers: torch.Tensor
     route: RouteCandidates
+    comparison: torch.Tensor | None = None
 
 
 class NNUEModel(nn.Module):
@@ -83,6 +84,8 @@ class NNUEModel(nn.Module):
             else None
         )
         self.probe_chunk = config.moe11_probe_chunk
+        if self.router is not None:
+            self.router.compare_bias_multiplier = config.moe_compare_bias_multiplier
         self.register_buffer("route_lut", None, persistent=False)
 
     def __setstate__(self, state):
@@ -236,7 +239,16 @@ class NNUEModel(nn.Module):
                 fake_quantize_weights,
                 weights,
             )
-            return CandidatePredictions(primary, challengers, route)
+            comparison = None
+            if route.comparison_id is not None:
+                comparison = self.whole_stack(
+                    ft,
+                    route.comparison_id,
+                    fake_quantize_acts,
+                    fake_quantize_weights,
+                    weights,
+                )
+            return CandidatePredictions(primary, challengers, route, comparison)
         else:
             expert_id = self.router.inference_ids(layer_stack_indices)
 

@@ -2,6 +2,7 @@
 
 import base64
 import csv
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -178,13 +179,22 @@ class RoutingDiagnostics:
                 ],
             }
         )
+        if len(self.counts) == 4:
+            history[-1]["comparison_bias_multiplier"] = (
+                self.router.compare_bias_multiplier
+            )
+            for expert, count in zip(
+                history[-1]["experts"], self.counts[3].tolist(), strict=True
+            ):
+                expert["comparison_primary_count"] = count
         settings["validation_bias_history"] = history
         self._write_settings(settings)
 
     def start_validation(self):
         # Rows store game and search-tree primary counts, then probe counts.
         counts = self.router.primary_counts
-        self.counts = counts.new_zeros((3, counts.numel()))
+        rows = 4 if self.router.compare_bias_multiplier is not None else 3
+        self.counts = counts.new_zeros((rows, counts.numel()))
         dtype = torch.float32 if counts.device.type == "mps" else torch.float64
         self.regret = counts.new_zeros((2, counts.numel()), dtype=dtype)
         self.val_gap_loss = self.new_gap_loss()
@@ -216,7 +226,7 @@ class RoutingDiagnostics:
         if self.rank != 0:
             return
 
-        game, tree, _ = self.counts.cpu().tolist()
+        game, tree, _ = self.counts[:3].cpu().tolist()
         primary = [a + b for a, b in zip(game, tree)]
         if not repeated_step:
             self.latest_train_window = (
@@ -247,6 +257,15 @@ class RoutingDiagnostics:
             f"least_used=[{low_summary}]",
             flush=True,
         )
+        if "comparison_loss" in metrics:
+            alternate = traffic_health(self.counts[3].tolist())
+            print(
+                f"[MoE bias comparison] multiplier=1 loss={metrics['main_loss']:.8f} "
+                f"multiplier={self.router.compare_bias_multiplier:g} loss={metrics['comparison_loss']:.8f} "
+                f"switches={metrics['comparison_switch_rate']:.2%} active={alternate['active']} "
+                f"effective={alternate['effective_experts']:.1f}",
+                flush=True,
+            )
         signal = [
             f"{name}={metrics[name]:.5g}"
             for name in (
@@ -506,6 +525,17 @@ class RoutingDiagnostics:
                 raw_lut.numpy().tobytes()
             ).decode("ascii"),
         }
+        multiplier = self.router.compare_bias_multiplier
+        if multiplier is not None:
+            alternate = self.router.lookup_table(multiplier=multiplier).cpu()
+            settings["comparison_lut"] = {
+                "bias_multiplier": multiplier,
+                "primary_sha256": hashlib.sha256(lut.numpy().tobytes()).hexdigest(),
+                "changed_contexts": int((alternate != lut).sum()),
+                "expert_ids_uint8_base64": base64.b64encode(
+                    alternate.numpy().tobytes()
+                ).decode("ascii"),
+            }
         self._write_settings(settings)
         # Count on the host once instead of contending on CUDA bins.
         lut_counts = lut.long().bincount(minlength=len(primary)).tolist()
@@ -513,7 +543,7 @@ class RoutingDiagnostics:
         validation = self.latest is not None and self.latest[0] == step
         scope = self.latest[1] if validation else "unavailable"
         if validation:
-            game, tree, val_probe = self.latest[2].cpu().tolist()
+            game, tree, val_probe = self.latest[2][:3].cpu().tolist()
             regret_sum, regret_weight = self.latest[3].cpu().tolist()
             val_total = sum(game) + sum(tree)
         else:

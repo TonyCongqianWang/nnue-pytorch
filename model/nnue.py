@@ -750,16 +750,33 @@ class NNUE(nn.Module):
             primary = predictions.route.primary
             num_experts = self.model.router.num_experts
             game_or_tree = primary + (batch[4].flatten() > 1).long() * num_experts
-            counts = primary.new_zeros(3 * num_experts)
+            comparison_id = predictions.route.comparison_id
+            rows = 3 if comparison_id is None else 4
+            counts = primary.new_zeros(rows * num_experts)
             indices = torch.cat(
                 (
                     game_or_tree,
                     predictions.route.challengers.flatten() + 2 * num_experts,
                 )
             )
+            if comparison_id is not None:
+                # Same positions, weights, quantization and lambda draw as the primary route.
+                indices = torch.cat((indices, comparison_id + 3 * num_experts))
+                metrics["comparison_loss"] = calculate_sf_loss(
+                    (
+                        predictions.comparison * self.model.quantization.nnue2score
+                    ).float(),
+                    batch[5].float(),
+                    batch[4].float(),
+                    self.config.loss_params,
+                    self.current_lambda,
+                )
+                metrics["comparison_switch_rate"] = (
+                    (comparison_id != primary).float().mean()
+                )
             counts.scatter_add_(0, indices, torch.ones_like(indices))
             outputs["routing_traffic"] = (
-                counts.view(3, num_experts),
+                counts.view(rows, num_experts),
                 metrics.pop("expert_regret"),
             )
             outputs["routing_gap_loss"] = metrics.pop("gap_loss")

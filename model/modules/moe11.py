@@ -86,9 +86,12 @@ class RouteCandidates(NamedTuple):
     disagreement: Tensor
     z_loss: Tensor
     raw_logit_span: Tensor
+    comparison_id: Tensor | None = None
 
 
 class JointRouter(nn.Module):
+    compare_bias_multiplier: float | None = None
+
     def __init__(
         self,
         exploration: float,
@@ -285,7 +288,10 @@ class JointRouter(nn.Module):
         return self.dispatch_logits(self.raw_logits(context_id))
 
     def inference_ids(self, context_id: Tensor) -> Tensor:
-        return (self(context_id) + center(self.bias.detach())).argmax(dim=-1)
+        return self.biased_ids(self(context_id), 1.0)
+
+    def biased_ids(self, logits: Tensor, multiplier: float) -> Tensor:
+        return (logits + center(self.bias.detach()) * multiplier).argmax(dim=-1)
 
     def starting_bias(self) -> Tensor:
         if self.eval_only_bias:
@@ -457,17 +463,22 @@ class JointRouter(nn.Module):
             disagreement,
             router_z_loss(raw),
             span,
+            self.biased_ids(logits, self.compare_bias_multiplier)
+            if not training and self.compare_bias_multiplier is not None
+            else None,
         )
 
     @torch.no_grad()
-    def lookup_table(self, chunk_size: int = 8192, *, unbiased: bool = False) -> Tensor:
+    def lookup_table(
+        self, chunk_size: int = 8192, *, unbiased: bool = False, multiplier: float = 1.0
+    ) -> Tensor:
         # Build from the current weights and frozen bias on every export.
         device = self.bias.device
         table = torch.empty(CONTEXTS, dtype=torch.uint8, device=device)
         for start in range(0, CONTEXTS, chunk_size):
             end = min(start + chunk_size, CONTEXTS)
             ids = torch.arange(start, end, device=device)
-            table[start:end] = (
-                self(ids).argmax(dim=-1) if unbiased else self.inference_ids(ids)
+            table[start:end] = self.biased_ids(
+                self(ids), 0.0 if unbiased else multiplier
             )
         return table

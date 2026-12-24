@@ -179,7 +179,7 @@ class RoutingDiagnostics:
                 ],
             }
         )
-        if len(self.counts) == 4:
+        if self.router.compare_bias_multiplier is not None:
             history[-1]["comparison_bias_multiplier"] = (
                 self.router.compare_bias_multiplier
             )
@@ -187,13 +187,18 @@ class RoutingDiagnostics:
                 history[-1]["experts"], self.counts[3].tolist(), strict=True
             ):
                 expert["comparison_primary_count"] = count
+        if self.router.extra_bias_multipliers:
+            history[-1]["bias_sweep"] = [
+                {"multiplier": v, "primary_counts": self.counts[k].tolist()}
+                for k, (_, v) in enumerate(self.router.validation_biases, start=3)
+            ]
         settings["validation_bias_history"] = history
         self._write_settings(settings)
 
     def start_validation(self):
         # Rows store game and search-tree primary counts, then probe counts.
         counts = self.router.primary_counts
-        rows = 4 if self.router.compare_bias_multiplier is not None else 3
+        rows = 3 + len(self.router.validation_biases)
         self.counts = counts.new_zeros((rows, counts.numel()))
         dtype = torch.float32 if counts.device.type == "mps" else torch.float64
         self.regret = counts.new_zeros((2, counts.numel()), dtype=dtype)
@@ -257,12 +262,12 @@ class RoutingDiagnostics:
             f"least_used=[{low_summary}]",
             flush=True,
         )
-        if "comparison_loss" in metrics:
-            alternate = traffic_health(self.counts[3].tolist())
+        for k, (name, multiplier) in enumerate(self.router.validation_biases, start=3):
+            alternate = traffic_health(self.counts[k].tolist())
             print(
                 f"[MoE bias comparison] multiplier=1 loss={metrics['main_loss']:.8f} "
-                f"multiplier={self.router.compare_bias_multiplier:g} loss={metrics['comparison_loss']:.8f} "
-                f"switches={metrics['comparison_switch_rate']:.2%} active={alternate['active']} "
+                f"multiplier={multiplier:g} loss={metrics[name + '_loss']:.8f} "
+                f"switches={metrics[name + '_switch_rate']:.2%} active={alternate['active']} "
                 f"effective={alternate['effective_experts']:.1f}",
                 flush=True,
             )
@@ -525,10 +530,19 @@ class RoutingDiagnostics:
                 raw_lut.numpy().tobytes()
             ).decode("ascii"),
         }
-        multiplier = self.router.compare_bias_multiplier
-        if multiplier is not None:
+        if self.router.extra_bias_multipliers:
+            # The matches can use two reduced biases; keep the full LUT available too.
+            settings["full_bias_lut"] = {
+                "bias_multiplier": 1.0,
+                "expert_ids_uint8_base64": base64.b64encode(
+                    lut.numpy().tobytes()
+                ).decode("ascii"),
+            }
+        for name, multiplier in self.router.validation_biases:
+            if multiplier == 0 and name != "comparison":
+                continue  # Already stored in unbiased_lut.
             alternate = self.router.lookup_table(multiplier=multiplier).cpu()
-            settings["comparison_lut"] = {
+            settings[f"{name}_lut"] = {
                 "bias_multiplier": multiplier,
                 "primary_sha256": hashlib.sha256(lut.numpy().tobytes()).hexdigest(),
                 "changed_contexts": int((alternate != lut).sum()),

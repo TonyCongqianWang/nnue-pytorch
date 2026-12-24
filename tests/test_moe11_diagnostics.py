@@ -150,7 +150,10 @@ def test_bias_comparison_uses_same_lambda_and_leaves_controller_unchanged(
 
     torch.manual_seed(33)
     nnue = make_nnue(
-        moe_compare_bias_multiplier=0.5, moe11_candidates=4, moe11_exploration=0.0
+        moe_compare_bias_multiplier=0.5,
+        moe_validation_bias_multipliers="0,0.75,0.85",
+        moe11_candidates=4,
+        moe11_exploration=0.0,
     ).eval()
     router = nnue.model.router
     batch = make_batch()
@@ -172,6 +175,12 @@ def test_bias_comparison_uses_same_lambda_and_leaves_controller_unchanged(
     counts = out["routing_traffic"][0]
     assert counts[:2, 1].sum() == counts[3, 0] == len(batch[-1])
     assert metrics["comparison_switch_rate"] == 1
+    assert counts.shape == (7, 64)
+    assert (counts[4:6, 0] == len(batch[-1])).all()
+    assert counts[6, 1] == len(batch[-1])
+    for key in ["bias_0.0_loss", "bias_0.75_loss"]:
+        torch.testing.assert_close(metrics[key], metrics["comparison_loss"])
+    torch.testing.assert_close(metrics["bias_0.85_loss"], metrics["main_loss"])
     flags = nnue.quantization_flags(10)
     ft = nnue.model.forward_ft(*batch[:4], *flags)
     alt = nnue.model.whole_stack(ft, torch.zeros_like(batch[-1]), *flags)
@@ -191,6 +200,15 @@ def test_bias_comparison_uses_same_lambda_and_leaves_controller_unchanged(
     assert settings["validation_bias_history"][0]["experts"][0][
         "comparison_primary_count"
     ] == len(batch[-1])
+    assert [
+        entry["multiplier"]
+        for entry in settings["validation_bias_history"][0]["bias_sweep"]
+    ] == [0.5, 0, 0.75, 0.85]
+    assert base64.b64decode(
+        settings["full_bias_lut"]["expert_ids_uint8_base64"]
+    ) == bytes([1] * 10)
+    assert settings["bias_0.85_lut"]["changed_contexts"] == 0
+    assert settings["bias_0.75_lut"]["changed_contexts"] == 10
     lut = settings["comparison_lut"]
     assert lut["changed_contexts"] == 10
     assert base64.b64decode(lut["expert_ids_uint8_base64"]) == bytes(10)

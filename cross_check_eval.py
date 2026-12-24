@@ -480,7 +480,10 @@ def main():
                 raise ValueError(
                     "Bias comparison requires an MoE checkpoint and a multiplier in [0, 1]"
                 )
-            ckpt_model.router.bias.mul_(cross_check_config.eval_bias_multiplier)
+            # Center before scaling, exactly as in the validation LUT.
+            ckpt_model.router.inference_bias_multiplier = (
+                cross_check_config.eval_bias_multiplier
+            )
 
     temp_net_path = None
     try:

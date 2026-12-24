@@ -751,7 +751,7 @@ class NNUE(nn.Module):
             num_experts = self.model.router.num_experts
             game_or_tree = primary + (batch[4].flatten() > 1).long() * num_experts
             comparison_id = predictions.route.comparison_id
-            rows = 3 if comparison_id is None else 4
+            rows = 3 + len(self.model.router.validation_biases)
             counts = primary.new_zeros(rows * num_experts)
             indices = torch.cat(
                 (
@@ -761,19 +761,26 @@ class NNUE(nn.Module):
             )
             if comparison_id is not None:
                 # Same positions, weights, quantization and lambda draw as the primary route.
-                indices = torch.cat((indices, comparison_id + 3 * num_experts))
-                metrics["comparison_loss"] = calculate_sf_loss(
-                    (
-                        predictions.comparison * self.model.quantization.nnue2score
-                    ).float(),
+                target, weights = sf_loss_targets(
                     batch[5].float(),
                     batch[4].float(),
                     self.config.loss_params,
                     self.current_lambda,
                 )
-                metrics["comparison_switch_rate"] = (
-                    (comparison_id != primary).float().mean()
+                costs = unreduced_sf_loss(
+                    (
+                        predictions.comparison * self.model.quantization.nnue2score
+                    ).float(),
+                    target,
+                    self.config.loss_params,
                 )
+                for k, (name, _) in enumerate(self.model.router.validation_biases):
+                    ids = comparison_id[:, k]
+                    indices = torch.cat((indices, ids + (3 + k) * num_experts))
+                    metrics[f"{name}_loss"] = weighted_mean(
+                        costs[:, k : k + 1], weights
+                    )
+                    metrics[f"{name}_switch_rate"] = (ids != primary).float().mean()
             counts.scatter_add_(0, indices, torch.ones_like(indices))
             outputs["routing_traffic"] = (
                 counts.view(rows, num_experts),

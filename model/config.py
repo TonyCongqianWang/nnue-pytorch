@@ -95,6 +95,8 @@ class ModelConfig(LayerStacksConfig):
     """Keep the bias EMA for validation and export, starting each training solve at zero."""
     moe_compare_bias_multiplier: float | None = None
     """Also validate and export a second LUT using this fraction of the frozen bias."""
+    moe_validation_bias_multipliers: str = ""
+    """Additional comma-separated frozen bias multipliers for validation and LUT export."""
     moe_balance_jitter: float = 0.0
     """Shared jitter scale for training dispatch and routing loss. Zero disables it."""
     moe_balance_jitter_distribution: Literal["uniform", "gaussian"] = "uniform"
@@ -109,6 +111,11 @@ class ModelConfig(LayerStacksConfig):
         int, tyro.conf.arg(name="moe-probe-chunk", aliases=("--moe11-probe-chunk",))
     ] = 8192
     """Maximum rows per no-grad dense probe chunk."""
+
+    def validation_bias_multipliers(self) -> tuple[float, ...]:
+        if not self.moe_validation_bias_multipliers:
+            return ()
+        return tuple(float(v) for v in self.moe_validation_bias_multipliers.split(","))
 
     def __post_init__(self):
         if not self.moe11:
@@ -131,6 +138,13 @@ class ModelConfig(LayerStacksConfig):
             0 <= self.moe_compare_bias_multiplier <= 1
         ):
             raise ValueError("Comparison bias multiplier must be between zero and one")
+        extra = self.validation_bias_multipliers()
+        if any(
+            not 0 <= v < 1 or v == self.moe_compare_bias_multiplier for v in extra
+        ) or len(set(extra)) != len(extra):
+            raise ValueError(
+                "Additional validation multipliers must be unique, in [0,1), and distinct from the comparison"
+            )
         if self.moe_eval_only_bias and (
             not self.moe11_balance or self.moe11_dispatch != "batch"
         ):

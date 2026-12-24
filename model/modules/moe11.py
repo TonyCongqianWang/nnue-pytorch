@@ -91,6 +91,19 @@ class RouteCandidates(NamedTuple):
 
 class JointRouter(nn.Module):
     compare_bias_multiplier: float | None = None
+    extra_bias_multipliers: tuple[float, ...] = ()
+    inference_bias_multiplier: float = 1.0
+
+    @property
+    def validation_biases(self):
+        comparisons = (
+            ()
+            if self.compare_bias_multiplier is None
+            else (("comparison", self.compare_bias_multiplier),)
+        )
+        return comparisons + tuple(
+            (f"bias_{v}", v) for v in self.extra_bias_multipliers
+        )
 
     def __init__(
         self,
@@ -288,7 +301,7 @@ class JointRouter(nn.Module):
         return self.dispatch_logits(self.raw_logits(context_id))
 
     def inference_ids(self, context_id: Tensor) -> Tensor:
-        return self.biased_ids(self(context_id), 1.0)
+        return self.biased_ids(self(context_id), self.inference_bias_multiplier)
 
     def biased_ids(self, logits: Tensor, multiplier: float) -> Tensor:
         return (logits + center(self.bias.detach()) * multiplier).argmax(dim=-1)
@@ -463,16 +476,24 @@ class JointRouter(nn.Module):
             disagreement,
             router_z_loss(raw),
             span,
-            self.biased_ids(logits, self.compare_bias_multiplier)
-            if not training and self.compare_bias_multiplier is not None
+            torch.stack(
+                [self.biased_ids(logits, v) for _, v in self.validation_biases], dim=1
+            )
+            if not training and self.validation_biases
             else None,
         )
 
     @torch.no_grad()
     def lookup_table(
-        self, chunk_size: int = 8192, *, unbiased: bool = False, multiplier: float = 1.0
+        self,
+        chunk_size: int = 8192,
+        *,
+        unbiased: bool = False,
+        multiplier: float | None = None,
     ) -> Tensor:
         # Build from the current weights and frozen bias on every export.
+        if multiplier is None:
+            multiplier = self.inference_bias_multiplier
         device = self.bias.device
         table = torch.empty(CONTEXTS, dtype=torch.uint8, device=device)
         for start in range(0, CONTEXTS, chunk_size):

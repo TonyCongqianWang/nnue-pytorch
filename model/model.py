@@ -86,6 +86,7 @@ class NNUEModel(nn.Module):
         self.probe_chunk = config.moe11_probe_chunk
         if self.router is not None:
             self.router.compare_bias_multiplier = config.moe_compare_bias_multiplier
+            self.router.extra_bias_multipliers = config.validation_bias_multipliers()
         self.register_buffer("route_lut", None, persistent=False)
 
     def __setstate__(self, state):
@@ -241,12 +242,18 @@ class NNUEModel(nn.Module):
             )
             comparison = None
             if route.comparison_id is not None:
-                comparison = self.whole_stack(
-                    ft,
-                    route.comparison_id,
-                    fake_quantize_acts,
-                    fake_quantize_weights,
-                    weights,
+                comparison = torch.cat(
+                    [
+                        self.whole_stack(
+                            ft,
+                            ids.contiguous(),
+                            fake_quantize_acts,
+                            fake_quantize_weights,
+                            weights,
+                        )
+                        for ids in route.comparison_id.unbind(1)
+                    ],
+                    dim=1,
                 )
             return CandidatePredictions(primary, challengers, route, comparison)
         else:

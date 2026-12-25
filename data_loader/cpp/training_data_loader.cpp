@@ -83,6 +83,98 @@ struct K32H3 {
     }
 };
 
+// Own king bucket (14) x material state x piece-square, see model/modules/features/k14h9.py.
+struct K14H9 {
+    static constexpr std::string_view NAME = "K14H9";
+
+    static constexpr int NUM_SQ           = 64;
+    static constexpr int NUM_KING_BUCKETS = 14;
+    static constexpr int NUM_KING_SQUARES = 32;
+    static constexpr int NUM_MINOR_STATES = 17;
+    static constexpr int NUM_ROOK_STATES  = 10;
+    static constexpr int NUM_QUEEN_STATES = 3;
+    static constexpr int NUM_PAWN_STATES  = 4;
+    static constexpr int NUM_HEAVY_STATES = 9;
+    static constexpr int NUM_PIECE_PLANES =
+      4 * NUM_MINOR_STATES + 2 * NUM_ROOK_STATES + 2 * NUM_QUEEN_STATES + 2 * NUM_PAWN_STATES;
+    static constexpr int PIECE_ROWS          = NUM_PIECE_PLANES * NUM_SQ;
+    static constexpr int KING_ROWS           = NUM_HEAVY_STATES * NUM_SQ;
+    static constexpr int FIRST_KING_ROW      = NUM_KING_BUCKETS * PIECE_ROWS;
+    static constexpr int INPUTS              = FIRST_KING_ROW + NUM_KING_SQUARES * KING_ROWS;
+    static constexpr int MAX_ACTIVE_FEATURES = 31;  // both kings share a feature
+
+    // By own king square, rank by rank from the first with files e..h
+    static constexpr int KingBuckets[NUM_KING_SQUARES] = {
+      0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 10, 11, 11, 11, 11,
+      12, 12, 12, 12, 12, 12, 12, 12, 13, 13, 13, 13, 13, 13, 13, 13,
+    };
+
+    struct Side {
+        int  heavy;  // 2 with a queen, otherwise 1 with a rook, otherwise 0
+        bool noPawns;
+    };
+
+    static Side side(const Position& pos, Color color) {
+        const auto has = [&](PieceType pt) { return pos.piecesBB(Piece(pt, color)).any(); };
+        return {has(PieceType::Queen) ? 2 : has(PieceType::Rook) ? 1 : 0, !has(PieceType::Pawn)};
+    }
+
+    static int minor_state(Side us, Side them) {
+        if (us.heavy == 2)
+            return them.heavy;
+        if (them.heavy == 2)
+            return 3 + us.heavy;
+        if (us.heavy == them.heavy)
+            return (us.heavy ? 9 : 5) + 2 * us.noPawns + them.noPawns;
+        return us.heavy ? 13 + us.noPawns : 15 + them.noPawns;
+    }
+
+    // State of a rook of `us`, which therefore has a heavy piece
+    static int rook_state(Side us, Side them) {
+        if (us.heavy == 2)
+            return them.heavy;
+        if (them.heavy == 2)
+            return 3;
+        return them.heavy ? 4 + 2 * us.noPawns + them.noPawns : 8 + us.noPawns;
+    }
+
+    static std::pair<int, int>
+    fill_features_sparse(const TrainingDataEntry& e, int* features, Color color) {
+        auto&      pos  = e.pos;
+        const auto ksq  = pos.kingSquare(color);
+        const Side us   = side(pos, color);
+        const Side them = side(pos, !color);
+
+        const int king_square = static_cast<int>(orient_flip_2(color, ksq, ksq));
+        const int king        = king_square / 8 * 4 + king_square % 8 - 4;
+
+        // First plane of each piece type and color (own, enemy)
+        const int minor        = minor_state(us, them);
+        const int pawn         = 2 * (us.heavy > 0) + (them.heavy > 0);
+        const int planes[5][2] = {
+          {94 + pawn, 98 + pawn},
+          {minor, 17 + minor},
+          {34 + minor, 51 + minor},
+          {us.heavy ? 68 + rook_state(us, them) : -1, them.heavy ? 78 + rook_state(them, us) : -1},
+          {88 + them.heavy, 91 + us.heavy},
+        };
+
+        int j = 0;
+        for (Square sq : pos.piecesBB())
+        {
+            const Piece p = pos.pieceAt(sq);
+            if (p.type() == PieceType::King)
+                continue;
+            const int plane = planes[static_cast<int>(p.type())][p.color() != color];
+            features[j++]   = static_cast<int>(orient_flip_2(color, sq, ksq)) + plane * NUM_SQ
+                          + KingBuckets[king] * PIECE_ROWS;
+        }
+        features[j++] = static_cast<int>(orient_flip_2(color, pos.kingSquare(!color), ksq))
+                      + (3 * us.heavy + them.heavy) * NUM_SQ + king * KING_ROWS + FIRST_KING_ROW;
+        return {j, INPUTS};
+    }
+};
+
 // Pawn attackers no longer target pawns; those relationships are represented by PP_3Wide.
 constexpr int numvalidtargets[6] = {4, 10, 8, 8, 10, 0};
 
@@ -425,6 +517,8 @@ static std::unique_ptr<IFeatureExtractor> make_single_extractor(std::string_view
         return std::make_unique<SimpleExtractor<PP_3Wide>>();
     if (name == "K32H3")
         return std::make_unique<SimpleExtractor<K32H3>>();
+    if (name == "K14H9")
+        return std::make_unique<SimpleExtractor<K14H9>>();
     return nullptr;
 }
 

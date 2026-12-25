@@ -19,16 +19,35 @@ class InputFeature(nn.Module, ABC):
     def virtual_layout(self) -> tuple[torch.Tensor, int] | None:
         """(virtual_weight, num_buckets) for a feature whose effective weight is
         ``weight + virtual_weight.repeat(num_buckets, 1)``, else None. merged_weight() and the
-        fused merge kernel (fused_weight_quant) both build the weight from it."""
+        fused merge kernel (fused_weight_quant) both build the weight from it. Features with several
+        such blocks of rows override weight_segments() instead."""
         return None
+
+    def weight_segments(
+        self,
+    ) -> list[tuple[torch.Tensor, torch.Tensor | None, int]] | None:
+        """[(weight, virtual_weight, num_buckets)] of consecutive row blocks which are each merged as
+        in virtual_layout(), or None for a feature without virtual weights."""
+        layout = self.virtual_layout()
+        return None if layout is None else [(self.weight, *layout)]
+
+    def list_buckets(self) -> tuple[int, int] | None:
+        """(first_row, rows_per_bucket) of the rows whose highest active one names the bucket of a
+        perspective, else None. Every perspective needs an active row there."""
+        if self.NUM_BUCKETS <= 1:
+            return None
+        return 0, self.NUM_INPUTS // self.NUM_BUCKETS
 
     def merged_weight(self) -> torch.Tensor:
         """Return effective weight matrix (with virtual weights merged if applicable)."""
-        layout = self.virtual_layout()
-        if layout is None:
+        segments = self.weight_segments()
+        if segments is None:
             return self.weight
-        virtual_weight, num_buckets = layout
-        return self.weight + virtual_weight.repeat(num_buckets, 1)
+        merged = [
+            weight if virtual is None else weight + virtual.repeat(num_buckets, 1)
+            for weight, virtual, num_buckets in segments
+        ]
+        return merged[0] if len(merged) == 1 else torch.cat(merged)
 
     @abstractmethod
     def coalesce(self) -> None: ...

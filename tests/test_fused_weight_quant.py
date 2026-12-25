@@ -15,17 +15,21 @@ needs_cuda = pytest.mark.skipif(
 )
 
 
-def _ft(device):
+K32H3 = "Full_Threats+PP_3Wide+K32H3^"
+K14H9 = "Full_Threats+PP_3Wide+K14H9^"
+
+
+def _ft(device, features=K32H3):
     torch.manual_seed(0)
     ft = ComposedFeatureTransformer(
-        get_feature_cls("Full_Threats+PP_3Wide+K32H3^"),
+        get_feature_cls(features),
         64,
         QuantizationManager(QuantizationConfig()),
     ).to(device)
     with torch.no_grad():
-        for f in ft.features:
-            if f.virtual_layout() is not None:
-                f.virtual_layout()[0].normal_(std=0.01)
+        for name, p in ft.named_parameters():
+            if "virtual" in name:
+                p.normal_(std=0.01)
     return ft
 
 
@@ -51,7 +55,7 @@ def test_segments_follow_declared_layouts():
     class OtherMerge(torch.nn.Module):
         weight = torch.zeros(2, 2)
 
-        def virtual_layout(self):
+        def weight_segments(self):
             return None
 
         def merged_weight(self):
@@ -60,9 +64,28 @@ def test_segments_follow_declared_layouts():
     assert FWQ.segments_of([OtherMerge()]) is None
 
 
+def test_segments_of_k14h9():
+    """Piece rows shared by the king buckets, then king rows with a virtual row for each of them."""
+    ft = _ft("cpu", K14H9)
+    k14h9 = ft.features[-1]
+    segs = FWQ.segments_of(ft.features)
+    assert [(w.shape[0], nb) for w, _, nb in segs] == [
+        (59808, 1),
+        (4560, 1),
+        (14 * 6528, 14),
+        (32 * 576, 1),
+    ]
+    assert segs[2][0] is k14h9.weight and segs[3][0] is k14h9.king_weight
+    merged = torch.cat(
+        [w if v is None else w + v.repeat(nb, 1) for w, v, nb in segs[2:]]
+    )
+    assert torch.equal(k14h9.merged_weight(), merged)
+
+
 @needs_cuda
-def test_fused_weight_path_matches_quantization_manager():
-    ft = _ft("cuda")
+@pytest.mark.parametrize("features", [K32H3, K14H9])
+def test_fused_weight_path_matches_quantization_manager(features):
+    ft = _ft("cuda", features)
     qm = ft.quantization
     params = list(ft.parameters())
     merged, bias = ft.merged_weight_and_bias(fake_quantize_weights=True)

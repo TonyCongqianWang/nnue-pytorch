@@ -221,7 +221,12 @@ class NNUE(nn.Module):
         threat_mult = optimizer_config.threat_lr_mult
         if (bucket_mult, threat_mult) != (1.0, 1.0):
             features = self.model.input.features
-            bucketed = {id(f.weight) for f in features if hasattr(f, "virtual_weight")}
+            bucketed = {
+                id(p)
+                for f in features
+                if hasattr(f, "virtual_weight")
+                for p in _get_parameters([f])
+            }
             threats = {
                 id(f.weight) for f in features if type(f).__name__ == "FullThreats"
             }

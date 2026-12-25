@@ -36,7 +36,7 @@ class OptimizerConfig(RangerLiteConfig, ScheduleFreeConfig, AdamWConfig):
 
     ft_bucket_lr_mult: float = 0.25
     """Learning-rate multiplier for the bucketed rows of factorized feature transformer inputs
-    (e.g. K32H3's king-bucket rows); their shared virtual rows keep the FT rate."""
+    (e.g. the king-bucket rows of K32H3 and K14H9); their shared virtual rows keep the FT rate."""
 
     threat_lr_mult: float = 0.5
     """Learning-rate multiplier for the Full_Threats rows."""

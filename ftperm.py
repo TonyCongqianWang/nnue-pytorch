@@ -566,7 +566,8 @@ def ft_permute_impl(model: NNUEModel, perm: npt.NDArray[np.int_]) -> None:
 
     # Apply the permutation in place.
     for f in model.input.features:
-        f.weight.copy_(f.weight[:, permutation])
+        for p in f.parameters():
+            p.copy_(p[:, permutation])
     model.input.bias.copy_(model.input.bias[permutation])
     model.layer_stacks.l1.linear.weight.copy_(
         model.layer_stacks.l1.linear.weight[:, permutation]

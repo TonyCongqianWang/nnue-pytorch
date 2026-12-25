@@ -47,19 +47,20 @@ _MAX_BLOCKS = 82 * 16
 
 def segments_of(features):
     """[(weight, virtual_weight or None, num_buckets)] for the feature set, from the layout each feature
-    declares (InputFeature.virtual_layout), or None when some feature merges its weight another way
+    declares (InputFeature.weight_segments), or None when some feature merges its weight another way
     (then the caller uses merged_weight())."""
     segs = []
     for f in features:
-        w = f.weight
-        layout = f.virtual_layout()
-        if layout is not None:
-            v, nb = layout
-            if w.shape[0] != v.shape[0] * nb or w.shape[1:] != v.shape[1:]:
-                return None
-            segs.append((w, v, nb))
-        elif f.merged_weight() is w:
-            segs.append((w, None, 1))
+        parts = f.weight_segments()
+        if parts is not None:
+            for w, v, nb in parts:
+                if v is not None and (
+                    w.shape[0] != v.shape[0] * nb or w.shape[1:] != v.shape[1:]
+                ):
+                    return None
+                segs.append((w, v, nb))
+        elif f.merged_weight() is f.weight:
+            segs.append((f.weight, None, 1))
         else:
             return None
     return segs

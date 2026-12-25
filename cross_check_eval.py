@@ -321,11 +321,9 @@ def init_random_weights(model: M.NNUEModel) -> None:
             min_w, max_w = model.quantization.get_ft_weight_bounds(
                 f.EXPORT_WEIGHT_DTYPE
             )
-            f.weight.data.uniform_(min_w * 1.2, max_w * 1.2)
-            touched.add(id(f.weight))
-            if hasattr(f, "virtual_weight") and f.virtual_weight is not None:
-                f.virtual_weight.data.uniform_(min_w * 1.2, max_w * 1.2)
-                touched.add(id(f.virtual_weight))
+            for p in f.parameters():
+                p.data.uniform_(min_w * 1.2, max_w * 1.2)
+                touched.add(id(p))
 
         model.input.bias.data.uniform_(-1.0, 1.0)
         touched.add(id(model.input.bias))

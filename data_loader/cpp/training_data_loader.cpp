@@ -29,60 +29,6 @@ static Square orient_flip_2(Color color, Square sq, Square ksq) {
     return sq;
 }
 
-struct K32H3 {
-    static constexpr std::string_view NAME = "K32H3";
-
-    static constexpr int NUM_SQ              = 64;
-    static constexpr int NUM_PT              = 12;
-    static constexpr int NUM_PLANES          = NUM_SQ * NUM_PT;
-    static constexpr int NUM_KING_BUCKETS    = NUM_SQ / 2;
-    static constexpr int NUM_STATES          = 3;
-    static constexpr int NUM_BUCKETS         = NUM_KING_BUCKETS * NUM_STATES;
-    static constexpr int INPUTS              = NUM_PLANES * NUM_BUCKETS;
-    static constexpr int MAX_ACTIVE_FEATURES = 32;
-
-    // clang-format off
-    static constexpr int KingBuckets[64] = {
-      -1, -1, -1, -1, 31, 30, 29, 28,
-      -1, -1, -1, -1, 27, 26, 25, 24,
-      -1, -1, -1, -1, 23, 22, 21, 20,
-      -1, -1, -1, -1, 19, 18, 17, 16,
-      -1, -1, -1, -1, 15, 14, 13, 12,
-      -1, -1, -1, -1, 11, 10, 9, 8,
-      -1, -1, -1, -1, 7, 6, 5, 4,
-      -1, -1, -1, -1, 3, 2, 1, 0
-    };
-    // clang-format on
-
-    static int block_idx(const Position& pos, Color color) {
-        if (pos.piecesBB(Piece(PieceType::Queen, !color)).any())
-            return 2;
-        for (Color c : {Color::White, Color::Black})
-            if (pos.piecesBB(Piece(PieceType::Rook, c)).any()
-                || pos.piecesBB(Piece(PieceType::Queen, c)).any())
-                return 1;
-        return 0;
-    }
-
-    static std::pair<int, int>
-    fill_features_sparse(const TrainingDataEntry& e, int* features, Color color) {
-        auto&      pos    = e.pos;
-        const auto ksq    = pos.kingSquare(color);
-        const int  kb     = KingBuckets[static_cast<int>(orient_flip_2(color, ksq, ksq))];
-        const int  bucket = block_idx(pos, color) * NUM_KING_BUCKETS + kb;
-
-        int j = 0;
-        for (Square sq : pos.piecesBB())
-        {
-            const Piece p     = pos.pieceAt(sq);
-            const int   p_idx = static_cast<int>(p.type()) * 2 + (p.color() != color);
-            features[j++]     = static_cast<int>(orient_flip_2(color, sq, ksq)) + p_idx * NUM_SQ
-                          + bucket * NUM_PLANES;
-        }
-        return {j, INPUTS};
-    }
-};
-
 // Own king bucket (14) x material state x piece-square, see model/modules/features/k14h9.py.
 struct K14H9 {
     static constexpr std::string_view NAME = "K14H9";
@@ -515,8 +461,6 @@ static std::unique_ptr<IFeatureExtractor> make_single_extractor(std::string_view
         return std::make_unique<SimpleExtractor<FullThreats>>();
     if (name == "PP_3Wide")
         return std::make_unique<SimpleExtractor<PP_3Wide>>();
-    if (name == "K32H3")
-        return std::make_unique<SimpleExtractor<K32H3>>();
     if (name == "K14H9")
         return std::make_unique<SimpleExtractor<K14H9>>();
     return nullptr;

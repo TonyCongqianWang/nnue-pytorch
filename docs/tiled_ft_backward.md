@@ -22,7 +22,7 @@ trainer it/s over the kernels it replaces there.
 
 1. **Preparation** (`tiled_ft_prep.py`, index tensors only).
    - `list_order` gives every list a sort key: the bucket of its highest row, when the last feature
-     of the set is bucketed (`InputFeature.list_buckets`, K32H3 and K14H9), followed by four min-hashes of
+     of the set is bucketed (`InputFeature.list_buckets`, K14H9), followed by four min-hashes of
      its rows. Sorting the keys gives the tile order.
    - `prepare` writes the entry keys tile by tile and sorts each tile. A tile holds about 23k
      entries with the default feature set, too many for one block, so its four 64-list sub-tiles

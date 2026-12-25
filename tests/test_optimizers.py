@@ -239,26 +239,26 @@ def test_ranger_stable_weight_decay_option():
 def test_virtual_ft_weight_decay_and_pruning():
     from model.nnue import _get_parameters
 
-    # Test K32H3^ which has virtual weights
-    config_k32h3 = NNUEConfig(
-        features="K32H3^",
+    # Test K14H9^ which has virtual weights
+    config_k14h9 = NNUEConfig(
+        features="K14H9^",
         optimizer_config=OptimizerConfig(
             ft_weight_decay=0.01,
             virtual_ft_weight_decay=0.05,
             dense_weight_decay=0.02,
         ),
     )
-    model_k32h3 = NNUE(config=config_k32h3)
+    model_k14h9 = NNUE(config=config_k14h9)
     real_ft = _get_parameters(
-        [model_k32h3.model.input], get_biases=False, get_virtual=False
+        [model_k14h9.model.input], get_biases=False, get_virtual=False
     )
     virtual_ft = _get_parameters(
-        [model_k32h3.model.input], get_biases=False, get_virtual=True
+        [model_k14h9.model.input], get_biases=False, get_virtual=True
     )
     assert len(real_ft) > 0
     assert len(virtual_ft) > 0
 
-    res = model_k32h3.configure_optimizers()
+    res = model_k14h9.configure_optimizers()
     opt = res[0][0]
     # Check that virtual weights group exists with correct weight decay
     found_real = False

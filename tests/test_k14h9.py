@@ -131,10 +131,15 @@ def _random_feature() -> K14H9:
 
 
 def test_virtual_weights_are_shared():
-    """Rows of a piece on a square share a virtual row in all king buckets and material states, and
-    king rows have one for each king."""
+    """The rows of a piece on a square share a virtual row in all king buckets and material states,
+    and another one for each material state. King rows have both for each king."""
     feature = _random_feature()
     virtual = feature.virtual_weight.detach().clone()
+    pieces_by_state, enemy_king, own_king = (
+        feature.virtual_state_weight.detach()
+        .clone()
+        .split([K14H9.PIECE_ROWS, 9 * 64, 9 * 32])
+    )
     with torch.no_grad():
         feature.weight.zero_()
         feature.king_weight.zero_()
@@ -143,16 +148,20 @@ def test_virtual_weights_are_shared():
     pieces = merged[: K14H9.NUM_PIECE_INPUTS].view(14, 102, 64, 8)
     plane = 0
     for virtual_plane, num_states in K14H9.PIECE_PLANES:
-        want = virtual[64 * virtual_plane :][:64]
         for _ in range(num_states):
+            want = (
+                virtual[64 * virtual_plane :][:64] + pieces_by_state[64 * plane :][:64]
+            )
             assert torch.equal(pieces[:, plane], want.expand(14, -1, -1))
             plane += 1
     assert plane == 102
 
     kings = merged[K14H9.NUM_PIECE_INPUTS :].view(32, 9, 64, 8)
     for k in range(32):
-        own = virtual[10 * 64 + k // 4 * 8 + k % 4 + 4]
-        assert torch.equal(kings[k], (own + virtual[11 * 64 :]).expand(9, -1, -1))
+        for state in range(9):
+            own = virtual[10 * 64 + k // 4 * 8 + k % 4 + 4] + own_king[32 * state + k]
+            enemy = virtual[11 * 64 :] + enemy_king[64 * state :][:64]
+            torch.testing.assert_close(kings[k, state], own + enemy)
 
 
 def test_clip_coalesce_and_export():
@@ -169,6 +178,7 @@ def test_clip_coalesce_and_export():
     export = feature.get_export_weights()
     feature.coalesce()
     assert not feature.virtual_weight.any()
+    assert not feature.virtual_state_weight.any()
     assert torch.equal(feature.merged_weight(), merged)
 
     loaded = K14H9(8)
@@ -202,7 +212,7 @@ def test_ft_permutation_keeps_the_evaluation():
 
 @pytest.mark.parametrize("features", ["K14H9^", "Full_Threats+PP_3Wide+K14H9^"])
 def test_optimizer_groups(features):
-    """Both bucketed weights use the learning rate multiplier for buckets, the virtual one doesn't."""
+    """Both bucketed weights use the learning rate multiplier for buckets, the virtual ones don't."""
     config = NNUEConfig(features=features)
     model = NNUE(config=config)
     optimizer = model.configure_optimizers()[0][0]
@@ -211,4 +221,4 @@ def test_optimizer_groups(features):
     base = config.optimizer_config.lr
     bucketed = base * config.optimizer_config.ft_bucket_lr_mult
     assert lr[id(k14h9.weight)] == lr[id(k14h9.king_weight)] == bucketed
-    assert lr[id(k14h9.virtual_weight)] == base
+    assert lr[id(k14h9.virtual_weight)] == lr[id(k14h9.virtual_state_weight)] == base

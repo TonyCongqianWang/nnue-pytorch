@@ -1,6 +1,5 @@
 import io
 
-import pytest
 import torch
 
 from cross_check_eval import init_random_weights
@@ -10,13 +9,12 @@ from model.modules.features import DEFAULT_FEATURES
 from model.utils.serialize import NNUEReader, NNUEWriter
 
 
-@pytest.mark.parametrize("features", [DEFAULT_FEATURES, "Full_Threats+PP_3Wide+K14H9^"])
-def test_random_weights_roundtrip(features):
+def test_random_weights_roundtrip():
     torch.manual_seed(42)
 
     config = ModelConfig()
     model = NNUEModel(
-        feature_name=features,
+        feature_name=DEFAULT_FEATURES,
         config=config,
     )
     # Initialize random weights covering full dynamic range and hitting clipping thresholds
@@ -28,7 +26,7 @@ def test_random_weights_roundtrip(features):
     assert len(bytes1) > 0
 
     # 2. Read back into model2
-    reader1 = NNUEReader(io.BytesIO(bytes1), features, config)
+    reader1 = NNUEReader(io.BytesIO(bytes1), DEFAULT_FEATURES, config)
     model2 = reader1.model
 
     # 3. Export model2
@@ -40,7 +38,7 @@ def test_random_weights_roundtrip(features):
     )
 
     # 4. Read back into model3
-    reader2 = NNUEReader(io.BytesIO(bytes2), features, config)
+    reader2 = NNUEReader(io.BytesIO(bytes2), DEFAULT_FEATURES, config)
     model3 = reader2.model
 
     # 5. Export model3

@@ -8,6 +8,7 @@ import torch
 from model.cupy_utils import HAS_CUPY
 from model.modules import ComposedFeatureTransformer, get_feature_cls
 from model.modules.feature_transformer import fused_weight_quant as FWQ
+from model.modules.features import DEFAULT_FEATURES
 from model.quantize import QuantizationConfig, QuantizationManager
 
 needs_cuda = pytest.mark.skipif(
@@ -15,14 +16,10 @@ needs_cuda = pytest.mark.skipif(
 )
 
 
-K32H3 = "Full_Threats+PP_3Wide+K32H3^"
-K14H9 = "Full_Threats+PP_3Wide+K14H9^"
-
-
-def _ft(device, features=K32H3):
+def _ft(device):
     torch.manual_seed(0)
     ft = ComposedFeatureTransformer(
-        get_feature_cls(features),
+        get_feature_cls(DEFAULT_FEATURES),
         64,
         QuantizationManager(QuantizationConfig()),
     ).to(device)
@@ -35,22 +32,22 @@ def _ft(device, features=K32H3):
 
 def test_segments_follow_declared_layouts():
     ft = _ft("cpu")
+    threats, pawn_pairs, k14h9 = ft.features
     segs = FWQ.segments_of(ft.features)
-    assert [
-        (w is f.weight, v is None, nb) for (w, v, nb), f in zip(segs, ft.features)
-    ] == [
-        (True, True, 1),
-        (True, True, 1),
-        (True, False, 96),
+    # K14H9: piece rows with virtual rows for all king buckets, then king rows with one for each
+    assert [(w.shape[0], v is None, nb) for w, v, nb in segs] == [
+        (59808, True, 1),
+        (4560, True, 1),
+        (14 * 6528, False, 14),
+        (32 * 576, False, 1),
     ]
+    weights = [threats.weight, pawn_pairs.weight, k14h9.weight, k14h9.king_weight]
+    assert all(w is weight for (w, _, _), weight in zip(segs, weights))
 
     # merged_weight() is built from the same declaration
-    threats, k32h3 = ft.features[0], ft.features[-1]
     assert threats.merged_weight() is threats.weight
-    assert torch.equal(
-        k32h3.merged_weight(),
-        k32h3.weight + k32h3.virtual_weight.repeat(k32h3.NUM_BUCKETS, 1),
-    )
+    merged = torch.cat([w + v.repeat(nb, 1) for w, v, nb in segs[2:]])
+    assert torch.equal(k14h9.merged_weight(), merged)
 
     class OtherMerge(torch.nn.Module):
         weight = torch.zeros(2, 2)
@@ -64,28 +61,9 @@ def test_segments_follow_declared_layouts():
     assert FWQ.segments_of([OtherMerge()]) is None
 
 
-def test_segments_of_k14h9():
-    """Piece rows shared by the king buckets, then king rows with a virtual row for each of them."""
-    ft = _ft("cpu", K14H9)
-    k14h9 = ft.features[-1]
-    segs = FWQ.segments_of(ft.features)
-    assert [(w.shape[0], nb) for w, _, nb in segs] == [
-        (59808, 1),
-        (4560, 1),
-        (14 * 6528, 14),
-        (32 * 576, 1),
-    ]
-    assert segs[2][0] is k14h9.weight and segs[3][0] is k14h9.king_weight
-    merged = torch.cat(
-        [w if v is None else w + v.repeat(nb, 1) for w, v, nb in segs[2:]]
-    )
-    assert torch.equal(k14h9.merged_weight(), merged)
-
-
 @needs_cuda
-@pytest.mark.parametrize("features", [K32H3, K14H9])
-def test_fused_weight_path_matches_quantization_manager(features):
-    ft = _ft("cuda", features)
+def test_fused_weight_path_matches_quantization_manager():
+    ft = _ft("cuda")
     qm = ft.quantization
     params = list(ft.parameters())
     merged, bias = ft.merged_weight_and_bias(fake_quantize_weights=True)

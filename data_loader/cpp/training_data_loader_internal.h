@@ -158,8 +158,8 @@ struct Stream: AnyStream {
 // see lib/parallel_dataloader.h (top) for the full pipeline map.
 struct FeaturedBatchStream final: Stream<SparseBatch> {
     using BaseType = Stream<SparseBatch>;
-    // Builders set the pipeline's throughput. With the default feature set
-    // (Full_Threats+PP_3Wide+K32H3^, B = 65536, 16 workers) the loader
+    // Builders set the pipeline's throughput. With Full_Threats, PP_3Wide
+    // and piece-square features (B = 65536, 16 workers) the loader
     // delivered 36 batches/s with 1/4 of the workers as builders, 46 with
     // 3/8, 49 with 1/2 and 48 with 5/8. Larger batches need proportionally
     // more decode workers to keep the pipeline fed (B = 131072, 32 workers:

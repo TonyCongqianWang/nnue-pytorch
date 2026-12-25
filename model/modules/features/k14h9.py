@@ -16,6 +16,13 @@ The rows are trained in two regular blocks, which the data loader indexes:
 
 The engine stores the king rows of an own king square within its king bucket, behind the piece rows.
 get_export_weights() and load_export_weights() convert between the two orders.
+
+The factorizer adds shared rows to them, at two levels:
+
+    virtual_weight        by piece and square, for all king buckets and material states
+    virtual_state_weight  by piece, square and material state, for all king buckets
+
+King rows add the shared rows of both kings.
 """
 
 import torch
@@ -39,7 +46,7 @@ class K14H9(InputFeature):
     NUM_HEAVY_STATES = 9
 
     # (virtual plane, number of material states) in the order of the piece planes. Virtual planes
-    # are numbered 2 * piece type + (enemy piece), as in K32H3.
+    # are numbered 2 * piece type + (enemy piece).
     # fmt: off
     PIECE_PLANES = (
         (2, 17), (3, 17),  # knights
@@ -58,6 +65,10 @@ class K14H9(InputFeature):
     NUM_KING_INPUTS = NUM_KING_SQUARES * KING_ROWS  # 18,432
     NUM_INPUTS = NUM_PIECE_INPUTS + NUM_KING_INPUTS  # 109,824
     NUM_INPUTS_VIRTUAL = 12 * NUM_SQ  # 768
+    # Piece rows as in a king bucket, 9 x 64 enemy king squares, 9 x 32 own king squares
+    NUM_INPUTS_VIRTUAL_STATE = (
+        PIECE_ROWS + KING_ROWS + NUM_HEAVY_STATES * NUM_KING_SQUARES
+    )  # 7,392
     NUM_REAL_FEATURES = NUM_INPUTS
     EXPORT_WEIGHT_DTYPE = torch.int8
 
@@ -74,6 +85,9 @@ class K14H9(InputFeature):
         self.virtual_weight = nn.Parameter(
             torch.zeros(self.NUM_INPUTS_VIRTUAL, num_outputs, dtype=torch.float32)
         )
+        self.virtual_state_weight = nn.Parameter(
+            torch.zeros(self.NUM_INPUTS_VIRTUAL_STATE, num_outputs, dtype=torch.float32)
+        )
 
         self.reset_parameters()
 
@@ -85,20 +99,29 @@ class K14H9(InputFeature):
     def _virtual_piece_rows(self) -> torch.Tensor:
         """The virtual weight of the piece rows, which is the same for all king buckets."""
         planes = self.virtual_weight.view(-1, self.NUM_SQ, self.num_outputs)
-        return torch.cat(
+        shared = torch.cat(
             [planes[p].repeat(num_states, 1) for p, num_states in self.PIECE_PLANES]
         )
+        return shared + self.virtual_state_weight[: self.PIECE_ROWS]
 
     def _virtual_king_rows(self) -> torch.Tensor:
-        """The virtual weight of the king rows: the sum of one row for each king square."""
+        """The virtual weight of the king rows: the sum of the shared rows of both kings."""
         planes = self.virtual_weight.view(-1, 8, 8, self.num_outputs)
         own = planes[self.OWN_KING_PLANE, :, 4:].reshape(-1, 1, 1, self.num_outputs)
         enemy = planes[self.ENEMY_KING_PLANE].reshape(1, 1, -1, self.num_outputs)
-        return (
-            (own + enemy)
-            .expand(-1, self.NUM_HEAVY_STATES, -1, -1)
-            .reshape(self.NUM_KING_INPUTS, self.num_outputs)
+
+        states = self.virtual_state_weight[self.PIECE_ROWS :]
+        enemy_states = states[: self.KING_ROWS].view(
+            1, self.NUM_HEAVY_STATES, self.NUM_SQ, self.num_outputs
         )
+        own_states = (
+            states[self.KING_ROWS :]
+            .view(self.NUM_HEAVY_STATES, self.NUM_KING_SQUARES, 1, self.num_outputs)
+            .transpose(0, 1)
+        )
+        # own king square x heavy state x enemy king square
+        rows = (own + own_states) + (enemy + enemy_states)
+        return rows.reshape(self.NUM_KING_INPUTS, self.num_outputs)
 
     def weight_segments(self) -> list[tuple[torch.Tensor, torch.Tensor | None, int]]:
         return [
@@ -121,6 +144,7 @@ class K14H9(InputFeature):
     @torch.no_grad()
     def zero_virtual_weights(self) -> None:
         self.virtual_weight.zero_()
+        self.virtual_state_weight.zero_()
 
     @torch.no_grad()
     def init_weights(self) -> None:
@@ -155,7 +179,7 @@ class K14H9(InputFeature):
 
     @torch.no_grad()
     def load_export_weights(self, export_weight: torch.Tensor) -> None:
-        """Load weights in the engine's row order. Zeros self.virtual_weight."""
+        """Load weights in the engine's row order. Zeros the virtual weights."""
         rows = torch.empty_like(export_weight)
         offset = 0
         for first, end in self._export_blocks():

@@ -87,9 +87,9 @@ class ComposedFeatureTransformer(nn.Module):
         return merged, b
 
     def list_buckets(self) -> tuple[int, int] | None:
-        """(first_row, rows_per_bucket) of the last feature when its rows are bucketed (K32H3,
-        K14H9), else None. Every perspective has rows in it, so the highest row of a perspective's
-        list names its bucket; the tiled backward groups lists by it."""
+        """(first_row, rows_per_bucket) of the last feature when its rows are bucketed (K14H9),
+        else None. Every perspective has rows in it, so the highest row of a perspective's list
+        names its bucket; the tiled backward groups lists by it."""
         last = self.features[-1]
         buckets = last.list_buckets()
         if buckets is None:

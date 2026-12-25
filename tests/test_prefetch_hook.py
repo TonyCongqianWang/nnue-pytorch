@@ -15,21 +15,11 @@ from model.quantize import QuantizationConfig, QuantizationManager
 
 def test_list_buckets_from_feature_set():
     ft = ComposedFeatureTransformer(
-        get_feature_cls("Full_Threats+PP_3Wide+K32H3^"),
-        64,
-        QuantizationManager(QuantizationConfig()),
-    )
-    # K32H3 is last: its rows start after Full_Threats + PP_3Wide, 768 rows per bucket.
-    assert ft.list_buckets() == (64368, 768)
-
-
-def test_list_buckets_k14h9():
-    ft = ComposedFeatureTransformer(
         get_feature_cls("Full_Threats+PP_3Wide+K14H9^"),
         64,
         QuantizationManager(QuantizationConfig()),
     )
-    # The king rows are last: 3 enemy heavy states x 64 squares per own king square and heavy state.
+    # The king rows of K14H9 are last: 3 enemy heavy states x 64 squares per own king square and heavy state.
     assert ft.list_buckets() == (64368 + 14 * 6528, 192)
 
 

@@ -681,7 +681,9 @@ SparseBatch::~SparseBatch() {
 void SparseBatch::fill_targets(int i, const TrainingDataEntry& e) {
     is_white[i] = static_cast<float>(e.pos.sideToMove() == Color::White);
     // Search-tree samples have no result: outcome 2 makes the loss use the score alone.
-    outcome[i]  = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
+    const float result = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
+    // Carry the file source through the existing batch ABI, decoded in calculate_sf_loss.
+    outcome[i]  = result + 10.0f * e.source_kind;
     score[i]    = e.score;
 }
 
@@ -1117,7 +1119,8 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
                 return true;
         }
 
-        if (config.decided_score > 0 && std::abs(e.score) >= config.decided_score
+        const int threshold = e.source_kind == 2 ? 165 : config.decided_score;
+        if (config.decided_score > 0 && std::abs(e.score) >= threshold
             && prng() < decided_skip_threshold)
             return true;
 

@@ -47,6 +47,14 @@ def remap_tablebase_score(
     return torch.where(is_mate, remapped_score, score)
 
 
+def _score_curve(score, offset, scaling):
+    return 0.5 * (
+        1.0
+        + ((score - offset) / scaling).sigmoid()
+        - ((-score - offset) / scaling).sigmoid()
+    )
+
+
 def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
     score = remap_tablebase_score(
         score,
@@ -55,15 +63,20 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
         decay=loss_params.tb_remap_decay,
     )
 
-    # convert the network and search scores to an estimate match result
-    # based on the win_rate_model, with scalings and offsets optimized
-    q = (scorenet - loss_params.in_offset) / loss_params.in_scaling
-    qm = (-scorenet - loss_params.in_offset) / loss_params.in_scaling
-    qf = 0.5 * (1.0 + q.sigmoid() - qm.sigmoid())
-
-    s = (score - loss_params.out_offset) / loss_params.out_scaling
-    sm = (-score - loss_params.out_offset) / loss_params.out_scaling
-    pf = 0.5 * (1.0 + s.sigmoid() - sm.sigmoid())
+    # The loader stores the source in the tens digit, preserving outcome 2
+    # for search-tree samples without a game result.
+    source = torch.floor(outcome / 10.0)
+    outcome = outcome - 10.0 * source
+    qf = _score_curve(scorenet, loss_params.in_offset, loss_params.in_scaling)
+    pf = _score_curve(score, loss_params.out_offset, loss_params.out_scaling)
+    if loss_params.target_mode == "dual_pf":
+        bt4 = _score_curve(
+            score, loss_params.bt4_out_offset, loss_params.bt4_out_scaling
+        )
+        ltc = _score_curve(
+            score, loss_params.ltc_out_offset, loss_params.ltc_out_scaling
+        )
+        pf = torch.where(source == 0, bt4, torch.where(source == 2, ltc, pf))
 
     # blend that eval based score with the actual game outcome
     # (search-tree samples, outcome > 1, have none and use the score alone)

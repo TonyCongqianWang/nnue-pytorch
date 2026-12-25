@@ -297,7 +297,36 @@ class SimpleTrainer:
     # ------------------------------------------------------------------
     # Training loop
     # ------------------------------------------------------------------
+    def _init_anchors(self):
+        self._anchors = []
+        module = _unwrap_module(self.model)
+        config = getattr(module, "config", None)
+        self._anchor_wd = getattr(config, "anchor_wd", 0.0)
+        if self._anchor_wd <= 0:
+            return
+        selected = {
+            id(p)
+            for name, p in module.model.named_parameters()
+            if p.requires_grad
+            and "bias" not in name
+            and (
+                config.anchor_scope == "full"
+                or "virtual" in name
+                or "layer_stacks" in name
+            )
+        }
+        for group in self.optimizer.param_groups:
+            for p in group["params"]:
+                if id(p) in selected:
+                    self._anchors.append((group, p, p.detach().clone()))
+
+    @torch.no_grad()
+    def _apply_anchors(self):
+        for group, param, initial in self._anchors:
+            param.lerp_(initial, group["lr"] * self._anchor_wd)
+
     def fit(self, train_loader, val_loader=None):
+        self._init_anchors()
         self.num_training_batches = (
             len(train_loader) if hasattr(train_loader, "__len__") else None
         )
@@ -347,6 +376,7 @@ class SimpleTrainer:
                 )
 
             self.optimizer.step()
+            self._apply_anchors()
 
             # Step OneCycleLR-style schedulers every optimizer step.
             for sch in self._schedulers:

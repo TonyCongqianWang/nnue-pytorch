@@ -3,7 +3,7 @@ from .feature_transformer import (
     ComposedFeatureTransformer,
 )
 from .features import (
-    K14H9,
+    K14M9,
     FeatureConfig,
     FullThreats,
     InputFeature,
@@ -14,7 +14,7 @@ from .features import (
 from .layer_stacks import LayerStacks
 
 __all__ = [
-    "K14H9",
+    "K14M9",
     "ComposedFeatureTransformer",
     "FeatureConfig",
     "FullThreats",

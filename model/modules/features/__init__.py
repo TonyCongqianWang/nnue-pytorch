@@ -7,16 +7,16 @@ import tyro
 
 from .full_threats import FullThreats
 from .input_feature import InputFeature
-from .k14h9 import K14H9
+from .k14m9 import K14M9
 from .pp_3wide import PP3Wide
 
 _FEATURE_COMPONENTS: dict[str, type[InputFeature]] = {
-    "K14H9^": K14H9,
+    "K14M9^": K14M9,
     "Full_Threats": FullThreats,
     "PP_3Wide": PP3Wide,
 }
 
-DEFAULT_FEATURES = "Full_Threats+PP_3Wide+K14H9^"
+DEFAULT_FEATURES = "Full_Threats+PP_3Wide+K14M9^"
 
 
 def get_feature_cls(name: str) -> list[Callable[[int], InputFeature]]:
@@ -35,7 +35,7 @@ class FeatureConfig:
         tyro.conf.arg(
             help="The feature set to use. Available: "
             + ", ".join(get_available_features())
-            + ". Combine with +, e.g. Full_Threats+PP_3Wide+K14H9^"
+            + ". Combine with +, e.g. Full_Threats+PP_3Wide+K14M9^"
         ),
     ] = DEFAULT_FEATURES
 
@@ -47,12 +47,12 @@ def add_feature_args(parser: argparse.ArgumentParser) -> None:
         default=DEFAULT_FEATURES,
         help="The feature set to use. Available: "
         + ", ".join(get_available_features())
-        + ". Combine with +, e.g. Full_Threats+PP_3Wide+K14H9^",
+        + ". Combine with +, e.g. Full_Threats+PP_3Wide+K14M9^",
     )
 
 
 __all__ = [
-    "K14H9",
+    "K14M9",
     "FeatureConfig",
     "FullThreats",
     "InputFeature",

@@ -26,7 +26,7 @@ _CUDA_TRANSPORT = pytest.mark.skipif(
 
 def _fen_batch(batch_size: int):
     return stream.get_sparse_batch_from_fens(
-        "Full_Threats+PP_3Wide+K14H9",
+        "Full_Threats+PP_3Wide+K14M9",
         [_FENS[i % len(_FENS)] for i in range(batch_size)],
         [i - batch_size // 2 for i in range(batch_size)],
         [i % 7 for i in range(batch_size)],
@@ -157,7 +157,7 @@ def test_unpinned_device_batch_unpacks_on_host(monkeypatch: pytest.MonkeyPatch) 
 )
 def test_stream_batches_are_padded_rows() -> None:
     s = stream.create_sparse_batch_stream(
-        b"Full_Threats+PP_3Wide+K14H9",
+        b"Full_Threats+PP_3Wide+K14M9",
         2,
         [_SMALL_BINPACK],
         1024,

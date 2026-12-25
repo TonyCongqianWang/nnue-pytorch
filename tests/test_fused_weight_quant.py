@@ -32,22 +32,22 @@ def _ft(device):
 
 def test_segments_follow_declared_layouts():
     ft = _ft("cpu")
-    threats, pawn_pairs, k14h9 = ft.features
+    threats, pawn_pairs, k14m9 = ft.features
     segs = FWQ.segments_of(ft.features)
-    # K14H9: piece rows with virtual rows for all king buckets, then king rows with one for each
+    # K14M9: piece rows with virtual rows for all king buckets, then king rows with one for each
     assert [(w.shape[0], v is None, nb) for w, v, nb in segs] == [
         (59808, True, 1),
         (4560, True, 1),
         (14 * 6528, False, 14),
         (32 * 576, False, 1),
     ]
-    weights = [threats.weight, pawn_pairs.weight, k14h9.weight, k14h9.king_weight]
+    weights = [threats.weight, pawn_pairs.weight, k14m9.weight, k14m9.king_weight]
     assert all(w is weight for (w, _, _), weight in zip(segs, weights))
 
     # merged_weight() is built from the same declaration
     assert threats.merged_weight() is threats.weight
     merged = torch.cat([w + v.repeat(nb, 1) for w, v, nb in segs[2:]])
-    assert torch.equal(k14h9.merged_weight(), merged)
+    assert torch.equal(k14m9.merged_weight(), merged)
 
     class OtherMerge(torch.nn.Module):
         weight = torch.zeros(2, 2)

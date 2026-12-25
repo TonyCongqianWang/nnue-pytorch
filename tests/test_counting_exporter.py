@@ -37,19 +37,19 @@ class TestCountingExporter(unittest.TestCase):
         return counting.size
 
     def test_default_config(self):
-        """The production config (Full_Threats+PP_3Wide+K14H9^, 1024/32/32)."""
-        size = self._roundtrip("Full_Threats+PP_3Wide+K14H9^", 1024, 32, 32)
+        """The production config (Full_Threats+PP_3Wide+K14M9^, 1024/32/32)."""
+        size = self._roundtrip("Full_Threats+PP_3Wide+K14M9^", 1024, 32, 32)
         self.assertGreater(size, 100_000_000)
 
     def test_small_config(self):
         """A small config still matches exactly."""
-        size = self._roundtrip("Full_Threats+PP_3Wide+K14H9^", 128, 16, 16)
+        size = self._roundtrip("Full_Threats+PP_3Wide+K14M9^", 128, 16, 16)
         self.assertGreater(size, 0)
 
     def test_custom_description(self):
         """A non-default description changes both equally."""
         self._roundtrip(
-            "Full_Threats+PP_3Wide+K14H9^",
+            "Full_Threats+PP_3Wide+K14M9^",
             128,
             16,
             16,
@@ -59,7 +59,7 @@ class TestCountingExporter(unittest.TestCase):
     def test_buf_compatibility(self):
         """The default exporter's buf is accessible via the writer property."""
         config = NNUEConfig()
-        config.features = "Full_Threats+PP_3Wide+K14H9^"
+        config.features = "Full_Threats+PP_3Wide+K14M9^"
         config.model_config.L1 = 128
         config.model_config.L2 = 16
         config.model_config.L3 = 16

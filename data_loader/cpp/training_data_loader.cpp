@@ -29,9 +29,9 @@ static Square orient_flip_2(Color color, Square sq, Square ksq) {
     return sq;
 }
 
-// Own king bucket (14) x material state x piece-square, see model/modules/features/k14h9.py.
-struct K14H9 {
-    static constexpr std::string_view NAME = "K14H9";
+// Own king bucket (14) x material state x piece-square, see model/modules/features/k14m9.py.
+struct K14M9 {
+    static constexpr std::string_view NAME = "K14M9";
 
     static constexpr int NUM_SQ           = 64;
     static constexpr int NUM_KING_BUCKETS = 14;
@@ -461,8 +461,8 @@ static std::unique_ptr<IFeatureExtractor> make_single_extractor(std::string_view
         return std::make_unique<SimpleExtractor<FullThreats>>();
     if (name == "PP_3Wide")
         return std::make_unique<SimpleExtractor<PP_3Wide>>();
-    if (name == "K14H9")
-        return std::make_unique<SimpleExtractor<K14H9>>();
+    if (name == "K14M9")
+        return std::make_unique<SimpleExtractor<K14M9>>();
     return nullptr;
 }
 

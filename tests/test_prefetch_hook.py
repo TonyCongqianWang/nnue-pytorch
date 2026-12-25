@@ -15,11 +15,11 @@ from model.quantize import QuantizationConfig, QuantizationManager
 
 def test_list_buckets_from_feature_set():
     ft = ComposedFeatureTransformer(
-        get_feature_cls("Full_Threats+PP_3Wide+K14H9^"),
+        get_feature_cls("Full_Threats+PP_3Wide+K14M9^"),
         64,
         QuantizationManager(QuantizationConfig()),
     )
-    # The king rows of K14H9 are last: 3 enemy heavy states x 64 squares per own king square and heavy state.
+    # The king rows of K14M9 are last: 3 enemy heavy states x 64 squares per own king square and heavy state.
     assert ft.list_buckets() == (64368 + 14 * 6528, 192)
 
 

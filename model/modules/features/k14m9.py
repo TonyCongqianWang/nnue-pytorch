@@ -1,4 +1,4 @@
-"""K14H9: own king bucket (14, mirrored to files e..h) x material state x piece-square.
+"""K14M9: own king bucket (14, mirrored to files e..h) x material state x piece-square.
 
 The heavy state of a side is 2 with a queen, otherwise 1 with a rook and otherwise 0. Every piece type
 only distinguishes the material states that are relevant for it:
@@ -34,10 +34,10 @@ from .input_feature import InputFeature
 KING_BUCKETS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10] + [11] * 4 + [12] * 8 + [13] * 8
 
 
-class K14H9(InputFeature):
+class K14M9(InputFeature):
     HASH = 0x3D92C5B7
-    FEATURE_NAME = "K14H9^"
-    INPUT_FEATURE_NAME = "K14H9"
+    FEATURE_NAME = "K14M9^"
+    INPUT_FEATURE_NAME = "K14M9"
     MAX_ACTIVE_FEATURES = 31  # both kings share a feature
 
     NUM_SQ = 64

@@ -36,10 +36,21 @@ class OptimizerConfig(RangerLiteConfig, ScheduleFreeConfig, AdamWConfig):
 
     ft_bucket_lr_mult: float = 0.25
     """Learning-rate multiplier for the bucketed rows of factorized feature transformer inputs
-    (e.g. K14H9's king-bucket rows); their shared virtual rows keep the FT rate."""
+    (e.g. K14M9's king-bucket rows); their shared virtual rows keep the FT rate."""
+
+    ft_state_lr_share: float = 0.5
+    """Share of the learning rate of the virtual rows that goes to the ones by material state (K14M9).
+    The ones for all material states get the rest, so the learning rate of their sum is always the FT
+    rate. 0 disables the factorizer by material state, 1 the one for all material states."""
 
     threat_lr_mult: float = 0.5
     """Learning-rate multiplier for the Full_Threats rows."""
+
+    def __post_init__(self):
+        if not 0.0 <= self.ft_state_lr_share <= 1.0:
+            raise ValueError(
+                f"ft_state_lr_share must be in [0, 1], got {self.ft_state_lr_share}."
+            )
 
     def get_optimizer_wrapper(self):
         optimizer_name = self.optimizer_name.lower().strip()

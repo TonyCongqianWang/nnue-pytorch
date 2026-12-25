@@ -217,6 +217,24 @@ class NNUE(nn.Module):
             )
             train_params.append({"params": gfb, "lr": LRs[3], "weight_decay": 0.0})
 
+        # Two levels of virtual rows add up, so they share the learning rate of one
+        state_share = optimizer_config.ft_state_lr_share
+        for f in self.model.input.features:
+            if not hasattr(f, "virtual_state_weight"):
+                continue
+            levels = (
+                (f.virtual_weight, 1.0 - state_share),
+                (f.virtual_state_weight, state_share),
+            )
+            split = {id(p) for p, _ in levels}
+            train_params[1]["params"] = [
+                p for p in train_params[1]["params"] if id(p) not in split
+            ]
+            for p, share in levels:
+                train_params.append(
+                    {"params": [p], "lr": LRs[0] * share, "weight_decay": virtual_ft_wd}
+                )
+
         bucket_mult = optimizer_config.ft_bucket_lr_mult
         threat_mult = optimizer_config.threat_lr_mult
         if (bucket_mult, threat_mult) != (1.0, 1.0):

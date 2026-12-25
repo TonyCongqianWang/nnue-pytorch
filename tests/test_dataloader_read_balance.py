@@ -108,7 +108,7 @@ def _make_stream(files, ddp=None, batch_size=BATCH_SIZE, cyclic=True):
     if ddp is None:
         ddp = DataloaderDDPConfig(0, 1)
     return stream.create_sparse_batch_stream(
-        b"K14H9",
+        b"K14M9",
         CONCURRENCY,
         files,
         batch_size,
@@ -265,7 +265,7 @@ class TestReadBalance(unittest.TestCase):
         for shuffle_buffer_entries in (0, 1024, 65536):
             for _ in range(3):
                 st = stream.create_sparse_batch_stream(
-                    b"K14H9",
+                    b"K14M9",
                     CONCURRENCY,
                     files,
                     4096,
@@ -339,7 +339,7 @@ class TestSharedCyclicStream(unittest.TestCase):
         from data_loader.dataset import SparseBatchProvider
 
         return SparseBatchProvider(
-            "K14H9",
+            "K14M9",
             self.files,
             BATCH_SIZE,
             cyclic=cyclic,
@@ -398,7 +398,7 @@ class TestSharedShuffleWindow(unittest.TestCase):
         from data_loader.dataset import DevicePrefetcher, SparseBatchProvider
 
         ds = SparseBatchProvider(
-            "K14H9",
+            "K14M9",
             self.files,
             4096,
             cyclic=True,
@@ -422,7 +422,7 @@ class TestSharedShuffleWindow(unittest.TestCase):
 
         def consume(rank):
             st = stream.create_sparse_batch_stream(
-                b"K14H9",
+                b"K14M9",
                 CONCURRENCY,
                 self.files,
                 4096,

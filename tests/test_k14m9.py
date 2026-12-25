@@ -1,5 +1,5 @@
-"""K14H9: the data loader and the export order against a reference written from the definition of the
-engine's feature indices (src/nnue/features/k14h9.h)."""
+"""K14M9: the data loader and the export order against a reference written from the definition of the
+engine's feature indices (src/nnue/features/k14m9.h)."""
 
 import chess
 import pytest
@@ -10,9 +10,10 @@ from cross_check_eval import init_random_weights
 from ftperm import ft_permute_impl
 from model.config import ModelConfig, NNUEConfig
 from model.model import NNUEModel
-from model.modules.features import K14H9
-from model.modules.features.k14h9 import KING_BUCKETS
+from model.modules.features import K14M9
+from model.modules.features.k14m9 import KING_BUCKETS
 from model.nnue import NNUE
+from model.optimizers.config import OptimizerConfig
 from model.quantize import QuantizationConfig, QuantizationManager
 
 FENS = [
@@ -99,14 +100,14 @@ def _engine_rows(board: chess.Board, us: chess.Color) -> set[int]:
 
 def test_loader_matches_engine_rows():
     # Load the number of each engine row as its weight, which gives the engine row of every input
-    feature = K14H9(1)
-    feature.load_export_weights(torch.arange(K14H9.NUM_REAL_FEATURES).float()[:, None])
+    feature = K14M9(1)
+    feature.load_export_weights(torch.arange(K14M9.NUM_REAL_FEATURES).float()[:, None])
     engine_row = feature.merged_weight()[:, 0].long()
 
     fens = FENS + [chess.Board(fen).mirror().fen() for fen in FENS]
     n = len(fens)
     batch = data_loader.get_sparse_batch_from_fens(
-        K14H9.INPUT_FEATURE_NAME, fens, [0] * n, [1] * n, [0] * n
+        K14M9.INPUT_FEATURE_NAME, fens, [0] * n, [1] * n, [0] * n
     )
     try:
         _, _, white, black, *_ = batch.contents.get_tensors("cpu")
@@ -121,9 +122,9 @@ def test_loader_matches_engine_rows():
         data_loader.destroy_sparse_batch(batch)
 
 
-def _random_feature() -> K14H9:
+def _random_feature() -> K14M9:
     torch.manual_seed(1)
-    feature = K14H9(8)
+    feature = K14M9(8)
     with torch.no_grad():
         for p in feature.parameters():
             p.uniform_(-0.6, 0.6)
@@ -138,16 +139,16 @@ def test_virtual_weights_are_shared():
     pieces_by_state, enemy_king, own_king = (
         feature.virtual_state_weight.detach()
         .clone()
-        .split([K14H9.PIECE_ROWS, 9 * 64, 9 * 32])
+        .split([K14M9.PIECE_ROWS, 9 * 64, 9 * 32])
     )
     with torch.no_grad():
         feature.weight.zero_()
         feature.king_weight.zero_()
     merged = feature.merged_weight()
 
-    pieces = merged[: K14H9.NUM_PIECE_INPUTS].view(14, 102, 64, 8)
+    pieces = merged[: K14M9.NUM_PIECE_INPUTS].view(14, 102, 64, 8)
     plane = 0
-    for virtual_plane, num_states in K14H9.PIECE_PLANES:
+    for virtual_plane, num_states in K14M9.PIECE_PLANES:
         for _ in range(num_states):
             want = (
                 virtual[64 * virtual_plane :][:64] + pieces_by_state[64 * plane :][:64]
@@ -156,7 +157,7 @@ def test_virtual_weights_are_shared():
             plane += 1
     assert plane == 102
 
-    kings = merged[K14H9.NUM_PIECE_INPUTS :].view(32, 9, 64, 8)
+    kings = merged[K14M9.NUM_PIECE_INPUTS :].view(32, 9, 64, 8)
     for k in range(32):
         for state in range(9):
             own = virtual[10 * 64 + k // 4 * 8 + k % 4 + 4] + own_king[32 * state + k]
@@ -181,7 +182,7 @@ def test_clip_coalesce_and_export():
     assert not feature.virtual_state_weight.any()
     assert torch.equal(feature.merged_weight(), merged)
 
-    loaded = K14H9(8)
+    loaded = K14M9(8)
     loaded.load_export_weights(export)
     assert torch.equal(loaded.merged_weight(), merged)
 
@@ -189,14 +190,14 @@ def test_clip_coalesce_and_export():
 def test_ft_permutation_keeps_the_evaluation():
     config = ModelConfig(L1=64)
     torch.manual_seed(3)
-    model = NNUEModel("K14H9^", config)
+    model = NNUEModel("K14M9^", config)
     init_random_weights(model)
     model.input.coalesce()
     model.layer_stacks.coalesce_layer_stacks_inplace()
 
     n = len(FENS)
     batch = data_loader.get_sparse_batch_from_fens(
-        K14H9.INPUT_FEATURE_NAME, FENS, [0] * n, [1] * n, [0] * n, model.ls_keys
+        K14M9.INPUT_FEATURE_NAME, FENS, [0] * n, [1] * n, [0] * n, model.ls_keys
     )
     try:
         us, them, white, black, _, _, stacks = batch.contents.get_tensors("cpu")
@@ -210,15 +211,39 @@ def test_ft_permutation_keeps_the_evaluation():
         data_loader.destroy_sparse_batch(batch)
 
 
-@pytest.mark.parametrize("features", ["K14H9^", "Full_Threats+PP_3Wide+K14H9^"])
-def test_optimizer_groups(features):
-    """Both bucketed weights use the learning rate multiplier for buckets, the virtual ones don't."""
-    config = NNUEConfig(features=features)
-    model = NNUE(config=config)
-    optimizer = model.configure_optimizers()[0][0]
-    lr = {id(p): g["initial_lr"] for g in optimizer.param_groups for p in g["params"]}
-    k14h9 = model.model.input.features[-1]
-    base = config.optimizer_config.lr
-    bucketed = base * config.optimizer_config.ft_bucket_lr_mult
-    assert lr[id(k14h9.weight)] == lr[id(k14h9.king_weight)] == bucketed
-    assert lr[id(k14h9.virtual_weight)] == lr[id(k14h9.virtual_state_weight)] == base
+@pytest.mark.parametrize("state_share", [0.0, 0.3, 0.5, 1.0])
+def test_learning_rate_does_not_depend_on_the_state_share(state_share):
+    """The levels of the factorizer share the FT rate, so an optimizer step changes the merged weight
+    by the same amount for all shares."""
+    config = NNUEConfig(
+        features="K14M9^",
+        model_config=ModelConfig(L1=64),
+        optimizer_config=OptimizerConfig(
+            ft_state_lr_share=state_share,
+            ft_weight_decay=0.0,
+            virtual_ft_weight_decay=0.0,
+        ),
+    )
+    nnue = NNUE(config=config)
+    optimizer = nnue.configure_optimizers()[0][0]
+    k14m9 = nnue.model.input.features[-1]
+    lr = {id(p): g["lr"] for g in optimizer.param_groups for p in g["params"]}
+    ft_lr = lr[id(k14m9.weight)] / config.optimizer_config.ft_bucket_lr_mult
+    assert lr[id(k14m9.weight)] == lr[id(k14m9.king_weight)]
+    assert lr[id(k14m9.virtual_state_weight)] == pytest.approx(ft_lr * state_share)
+
+    before = k14m9.merged_weight().detach().clone()
+    for p in k14m9.parameters():
+        p.grad = torch.ones_like(p)
+    optimizer.step()
+    step = (before - k14m9.merged_weight().detach()) / ft_lr
+
+    # Bucketed row, and shared rows of the piece or of both kings
+    pieces, kings = step.split([K14M9.NUM_PIECE_INPUTS, K14M9.NUM_KING_INPUTS])
+    torch.testing.assert_close(pieces, torch.full_like(pieces, 1.25), rtol=0, atol=2e-3)
+    torch.testing.assert_close(kings, torch.full_like(kings, 2.25), rtol=0, atol=2e-3)
+
+
+def test_state_share_is_checked():
+    with pytest.raises(ValueError, match="ft_state_lr_share"):
+        OptimizerConfig(ft_state_lr_share=1.5)

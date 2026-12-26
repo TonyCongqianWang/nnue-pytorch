@@ -267,6 +267,26 @@ class NNUE(nn.Module):
                 }
             )
 
+        # Match the reference threat and pawn-pair rates independently of
+        # the K14M9 virtual rows, which already share a single FT rate.
+        for f in self.model.input.features:
+            factors = f.virtual_factors()
+            if not factors:
+                continue
+            ids = {id(w) for w, _ in factors}
+            vrows = train_params[1]["params"]
+            train_params[1]["params"] = [p for p in vrows if id(p) not in ids]
+            mult = optimizer_config.hier_virtual_lr_mult
+            if type(f).__name__ == "FullThreats":
+                mult *= threat_mult
+            train_params.append(
+                {
+                    "params": [p for p in vrows if id(p) in ids],
+                    "lr": LRs[0] * mult,
+                    "weight_decay": virtual_ft_wd,
+                }
+            )
+
         # Merge the param groups with the identical (lr, weight_decay).
         from collections import defaultdict
 

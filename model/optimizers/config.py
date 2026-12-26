@@ -46,6 +46,9 @@ class OptimizerConfig(RangerLiteConfig, ScheduleFreeConfig, AdamWConfig):
     threat_lr_mult: float = 0.5
     """Learning-rate multiplier for the Full_Threats rows."""
 
+    hier_virtual_lr_mult: float = 0.15
+    """Learning-rate multiplier for hierarchical virtual factor tables (--ft-hier-factors)."""
+
     def __post_init__(self):
         if not 0.0 <= self.ft_state_lr_share <= 1.0:
             raise ValueError(

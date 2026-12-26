@@ -72,7 +72,7 @@ class K14M9(InputFeature):
     NUM_REAL_FEATURES = NUM_INPUTS
     EXPORT_WEIGHT_DTYPE = torch.int8
 
-    def __init__(self, num_outputs: int):
+    def __init__(self, num_outputs: int, hier_factors: bool = False):
         super().__init__()
 
         self.num_outputs = num_outputs
@@ -89,7 +89,27 @@ class K14M9(InputFeature):
             torch.zeros(self.NUM_INPUTS_VIRTUAL_STATE, num_outputs, dtype=torch.float32)
         )
 
+        # K14M9 keeps its native two levels. In a hierarchical FT the fused
+        # kernel needs a row index for each piece and king segment.
+        if hier_factors:
+            self.register_buffer(
+                "piece_map",
+                torch.arange(self.NUM_PIECE_INPUTS, dtype=torch.int32)
+                % self.PIECE_ROWS,
+                persistent=False,
+            )
+            self.register_buffer(
+                "king_map",
+                torch.arange(self.NUM_KING_INPUTS, dtype=torch.int32),
+                persistent=False,
+            )
         self.reset_parameters()
+
+    def mapped_segments(self):
+        return [
+            (self.weight, [(self._virtual_piece_rows(), self.piece_map)]),
+            (self.king_weight, [(self._virtual_king_rows(), self.king_map)]),
+        ]
 
     def list_buckets(self) -> tuple[int, int]:
         # Every perspective has one king row, and it is the highest one. Group by own king square and

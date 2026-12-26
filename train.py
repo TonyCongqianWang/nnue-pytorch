@@ -288,6 +288,10 @@ def main():
         # from .pt the optimizer is only created after the training is started
         nnue.max_epoch = max_epoch
         nnue.num_batches_per_epoch = args.num_batches_per_epoch
+        if nnue.model.input.hier_factors and not args.nnue_config.model_config.ft_hier_factors:
+            from model.c4 import prepare_c4
+
+            prepare_c4(nnue.model)
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index
 

@@ -53,3 +53,31 @@ def test_partial_anchor_uses_current_group_lr():
             p.add_(1)
         trainer._apply_anchors()
         torch.testing.assert_close(p, initial + (0.75 if anchored else 1.0))
+
+
+def test_bt6_to_c4_preserves_export_and_loads_flat():
+    from model.c4 import prepare_c4
+
+    net = NNUE(NNUEConfig(model_config=ModelConfig(L1=32, ft_hier_factors=True)))
+    model = net.model
+    with torch.no_grad():
+        for p in model.parameters():
+            p.uniform_(-0.2, 0.2)
+
+    def exported():
+        inputs = [f.get_export_weights().clone() for f in model.input.features]
+        dense = [
+            p.detach().clone()
+            for stack in model.layer_stacks.get_coalesced_layer_stacks()
+            for layer in stack
+            for p in layer.parameters()
+        ]
+        return inputs + dense
+
+    before = exported()
+    prepare_c4(model)
+    for x, y in zip(before, exported(), strict=True):
+        torch.testing.assert_close(x, y, atol=1e-6, rtol=1e-6)
+    assert not any(f.virtual_factors() for f in model.input.features)
+    flat = NNUE(NNUEConfig(model_config=ModelConfig(L1=32)))
+    flat.model.load_state_dict(model.state_dict(), strict=True)

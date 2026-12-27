@@ -51,6 +51,7 @@ namespace binpack {
         std::int16_t score;
         std::uint16_t ply;
         std::int16_t result;
+        std::uint8_t source_kind = 0; // BT4, BT6, LTC (UCI centipawns), tablebase
 
         [[nodiscard]] bool isValid() const
         {
@@ -66,6 +67,15 @@ namespace binpack {
         // The win rate model returns the probability (per mille) of winning given an eval
         // and a game-ply. The model fits rather accurately the LTC fishtest statistics.
         std::tuple<double, double, double> win_rate_model() const {
+
+           if (source_kind == 2) {
+               // LTC scores are already in normalized UCI centipawns.
+               double x = std::clamp(double(score), -2000.0, 2000.0);
+               constexpr double b = 21.5 * 1.5;
+               double w = 1.0 / (1.0 + std::exp((100.0 - x) / b));
+               double l = 1.0 / (1.0 + std::exp((100.0 + x) / b));
+               return std::make_tuple(w, l, 1.0 - w - l);
+           }
 
            // The model captures only up to 240 plies, so limit input (and rescale)
            double m = std::min(240, int(ply)) / 64.0;

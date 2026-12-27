@@ -29,11 +29,12 @@ static Square orient_flip_2(Color color, Square sq, Square ksq) {
     return sq;
 }
 
-struct K32H3 {
-    static constexpr std::string_view NAME = "K32H3";
+template<bool SplitPawns>
+struct KingHeavy {
+    static constexpr std::string_view NAME = SplitPawns ? "K32H3P" : "K32H3";
 
     static constexpr int NUM_SQ              = 64;
-    static constexpr int NUM_PT              = 12;
+    static constexpr int NUM_PT              = SplitPawns ? 14 : 12;
     static constexpr int NUM_PLANES          = NUM_SQ * NUM_PT;
     static constexpr int NUM_KING_BUCKETS    = NUM_SQ / 2;
     static constexpr int NUM_STATES          = 3;
@@ -69,19 +70,36 @@ struct K32H3 {
         auto&      pos    = e.pos;
         const auto ksq    = pos.kingSquare(color);
         const int  kb     = KingBuckets[static_cast<int>(orient_flip_2(color, ksq, ksq))];
-        const int  bucket = block_idx(pos, color) * NUM_KING_BUCKETS + kb;
+        const int  block  = block_idx(pos, color);
+        const int  bucket = block * NUM_KING_BUCKETS + kb;
+
+        int enemyPawn = 1;
+        if constexpr (SplitPawns)
+        {
+            // Keep training rows in the same king/block for tiled FT backward.
+            auto hasMinor = [&](Color c) {
+                return pos.piecesBB(Piece(PieceType::Knight, c)).any()
+                    || pos.piecesBB(Piece(PieceType::Bishop, c)).any();
+            };
+            const int sides = hasMinor(Color::White) + hasMinor(Color::Black);
+            if (block != 2 && sides != 2)
+                enemyPawn = block == 1 && sides == 0 ? 13 : 12;
+        }
 
         int j = 0;
         for (Square sq : pos.piecesBB())
         {
             const Piece p     = pos.pieceAt(sq);
             const int   p_idx = static_cast<int>(p.type()) * 2 + (p.color() != color);
-            features[j++]     = static_cast<int>(orient_flip_2(color, sq, ksq)) + p_idx * NUM_SQ
+            features[j++]     = static_cast<int>(orient_flip_2(color, sq, ksq)) + (p_idx == 1 ? enemyPawn : p_idx) * NUM_SQ
                           + bucket * NUM_PLANES;
         }
         return {j, INPUTS};
     }
 };
+
+using K32H3 = KingHeavy<false>;
+using K32H3P = KingHeavy<true>;
 
 // Pawn attackers no longer target pawns; those relationships are represented by PP_3Wide.
 constexpr int numvalidtargets[6] = {4, 10, 8, 8, 10, 0};
@@ -409,6 +427,8 @@ static std::unique_ptr<IFeatureExtractor> make_single_extractor(std::string_view
         return std::make_unique<SimpleExtractor<FullThreats>>();
     if (name == "PP_3Wide")
         return std::make_unique<SimpleExtractor<PP_3Wide>>();
+    if (name == "K32H3P")
+        return std::make_unique<SimpleExtractor<K32H3P>>();
     if (name == "K32H3")
         return std::make_unique<SimpleExtractor<K32H3>>();
     return nullptr;
@@ -629,7 +649,9 @@ SparseBatch::~SparseBatch() {
 void SparseBatch::fill_targets(int i, const TrainingDataEntry& e) {
     is_white[i] = static_cast<float>(e.pos.sideToMove() == Color::White);
     // Search-tree samples have no result: outcome 2 makes the loss use the score alone.
-    outcome[i]  = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
+    const float result = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
+    // Carry the file source through the existing batch ABI, decoded in calculate_sf_loss.
+    outcome[i]  = result + 10.0f * e.source_kind;
     score[i]    = e.score;
 }
 
@@ -900,7 +922,7 @@ FenBatch* FenBatchStream::next() {
 std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkipConfig config) {
     if (!config.filtered && !config.wld_filtered && config.random_fen_skipping <= 0
         && config.early_fen_skipping < 0 && config.soft_early_fen_skipping <= 0
-        && config.decided_score <= 0)
+        && config.decided_score <= 0 && !config.tree_pc_filter)
     {
         return nullptr;
     }
@@ -1025,9 +1047,80 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
             early_ply_accept_prob = std::move(early_ply_accept_prob),
             prng = rng::SplitMix64(), last_ply = -1, last_score = VALUE_NONE, alpha = 1.0,
             pc_history_all = std::array<double, 33>{}, pc_history_all_total = 0.0,
+            pc_history_passed = std::array<double, 33>{}, pc_history_passed_total = 0.0,
+            tree_pc_history = std::array<double, 33>{}, tree_pc_history_total = 0.0,
+            tree_scale = 0.0, tree_step_count = uint64_t(0),
             step_count = uint64_t(0)](const TrainingDataEntry& e) mutable {
         if (e.ply == TREE_SAMPLE_PLY)
-            return e.score == VALUE_NONE || prng() < tree_sample_skip_threshold;
+        {
+            if (e.score == VALUE_NONE)
+                return true;
+
+            if (!config.tree_pc_filter)
+                return prng() < tree_sample_skip_threshold;
+
+            // Piece Count Filter for tree samples: their own arrival history and the mix of
+            // the accepted game positions (the spline target until enough of those are seen),
+            // scaled so that tree_sample_accept of them pass.
+            const int tree_pc = e.pos.piecesBB().count();
+            if (tree_pc < 0 || tree_pc > 32)
+                return true;
+
+            tree_pc_history[tree_pc] += 1.0;
+            tree_pc_history_total += 1.0;
+            tree_step_count++;
+
+            const double tree_accept = std::clamp(config.tree_sample_accept, 0.0, 1.0);
+
+            const bool use_game_mix = pc_history_passed_total >= 10000.0;
+            auto       tree_target  = [&](int i) {
+                return use_game_mix ? pc_history_passed[i] / pc_history_passed_total
+                                    : target_pc_weights_lut[i] / target_pc_weights_total;
+            };
+
+            bool tree_should_update =
+              (tree_step_count == 100 || tree_step_count == 500 || tree_step_count == 1000
+               || tree_step_count == 2500 || tree_step_count == 5000
+               || (tree_step_count > 5000 && tree_step_count % 10000 == 0));
+
+            if (tree_should_update)
+            {
+                // accept(pc) = min(1, scale * target share / arrival share)
+                auto accepted_share = [&](double scale) {
+                    double sum = 0.0;
+                    for (int i = 0; i < 33; ++i)
+                        sum += std::min(tree_pc_history[i],
+                                        scale * tree_pc_history_total * tree_target(i));
+                    return sum / tree_pc_history_total;
+                };
+
+                double lo = 0.0, hi = 1.0;
+                while (accepted_share(hi) < tree_accept && hi < 1e6)
+                    hi *= 2.0;
+                for (int i = 0; i < 50; ++i)
+                {
+                    const double mid = 0.5 * (lo + hi);
+                    (accepted_share(mid) < tree_accept ? lo : hi) = mid;
+                }
+                tree_scale = hi;
+
+                if (tree_step_count >= 10000 && tree_step_count % 10000 == 0)
+                {
+                    for (int i = 0; i < 33; ++i)
+                        tree_pc_history[i] *= 0.5;
+                    tree_pc_history_total *= 0.5;
+                }
+            }
+
+            double tree_accept_prob = tree_accept;
+            if (tree_scale > 0.0)
+                tree_accept_prob = tree_scale * tree_pc_history_total * tree_target(tree_pc)
+                                 / tree_pc_history[tree_pc];
+            tree_accept_prob = std::clamp(tree_accept_prob, 0.0, 1.0);
+
+            return prng() < static_cast<uint64_t>((1.0 - tree_accept_prob)
+                                                       * static_cast<double>(~0ULL));
+        }
 
         // skip when score 0 was used as placeholder
         // detected through heuristic:
@@ -1064,7 +1157,8 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
                 return true;
         }
 
-        if (config.decided_score > 0 && std::abs(e.score) >= config.decided_score
+        const int threshold = e.source_kind == 2 ? 165 : config.decided_score;
+        if (config.decided_score > 0 && std::abs(e.score) >= threshold
             && prng() < decided_skip_threshold)
             return true;
 
@@ -1150,6 +1244,8 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
             return true;
         }
 
+        pc_history_passed[pc] += 1.0;
+        pc_history_passed_total += 1.0;
         return false;
     };
 }

@@ -24,6 +24,7 @@ for _sq, _bucket in enumerate(KingBuckets):
 
 
 class K32H3(InputFeature):
+    EXTRA_PAWNS = ()
     HASH = 0xAB005CEF
     FEATURE_NAME = "K32H3^"
     INPUT_FEATURE_NAME = "K32H3"
@@ -42,16 +43,45 @@ class K32H3(InputFeature):
     NUM_REAL_FEATURES = 704 * NUM_BUCKETS  # 67,584
     EXPORT_WEIGHT_DTYPE = torch.int8
 
-    def __init__(self, num_outputs: int):
+    def __init__(self, num_outputs: int, hier_factors: bool = False):
         super().__init__()
 
         self.num_outputs = num_outputs
+        self.hier_factors = hier_factors
         self.weight = nn.Parameter(
             torch.empty(self.NUM_INPUTS, num_outputs, dtype=torch.float32)
         )
         self.virtual_weight = nn.Parameter(
             torch.zeros(self.NUM_INPUTS_VIRTUAL, num_outputs, dtype=torch.float32)
         )
+        if self.hier_factors:
+            self.virtual_king_weight = nn.Parameter(
+                torch.zeros(
+                    self.NUM_KING_BUCKETS * self.NUM_PLANES,
+                    num_outputs,
+                    dtype=torch.float32,
+                )
+            )
+            self.virtual_block_weight = nn.Parameter(
+                torch.zeros(
+                    self.NUM_STATES * self.NUM_PLANES,
+                    num_outputs,
+                    dtype=torch.float32,
+                )
+            )
+            rows = torch.arange(self.NUM_INPUTS, dtype=torch.int32)
+            self.register_buffer("map_global", rows % self.NUM_PLANES, persistent=False)
+            self.register_buffer(
+                "map_king",
+                rows % (self.NUM_KING_BUCKETS * self.NUM_PLANES),
+                persistent=False,
+            )
+            self.register_buffer(
+                "map_block",
+                (rows // (self.NUM_KING_BUCKETS * self.NUM_PLANES)) * self.NUM_PLANES
+                + (rows % self.NUM_PLANES),
+                persistent=False,
+            )
 
         self.reset_parameters()
 
@@ -59,17 +89,45 @@ class K32H3(InputFeature):
     def own_king_square(cls, bucket: int) -> int:
         return InverseKingBuckets[bucket % cls.NUM_KING_BUCKETS]
 
-    def virtual_layout(self) -> tuple[torch.Tensor, int]:
+    def virtual_layout(self) -> tuple[torch.Tensor, int] | None:
+        if self.hier_factors:
+            return None
         return self.virtual_weight, self.NUM_BUCKETS
+
+    def virtual_factors(self) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        if not self.hier_factors:
+            return []
+        return [
+            (self.virtual_weight, self.map_global),
+            (self.virtual_king_weight, self.map_king),
+            (self.virtual_block_weight, self.map_block),
+        ]
 
     @torch.no_grad()
     def coalesce(self) -> None:
-        self.weight.add_(self.virtual_weight.repeat(self.NUM_BUCKETS, 1))
+        if self.hier_factors:
+            p_view = self.weight.view(
+                self.NUM_STATES, self.NUM_KING_BUCKETS, self.NUM_PLANES, -1
+            )
+            p_view.add_(self.virtual_weight.view(1, 1, self.NUM_PLANES, -1))
+            p_view.add_(
+                self.virtual_king_weight.view(
+                    1, self.NUM_KING_BUCKETS, self.NUM_PLANES, -1
+                )
+            )
+            p_view.add_(
+                self.virtual_block_weight.view(self.NUM_STATES, 1, self.NUM_PLANES, -1)
+            )
+        else:
+            self.weight.add_(self.virtual_weight.repeat(self.NUM_BUCKETS, 1))
         self.zero_virtual_weights()
 
     @torch.no_grad()
     def zero_virtual_weights(self) -> None:
         self.virtual_weight.zero_()
+        if self.hier_factors:
+            self.virtual_king_weight.zero_()
+            self.virtual_block_weight.zero_()
 
     @torch.no_grad()
     def init_weights(self) -> None:
@@ -81,6 +139,26 @@ class K32H3(InputFeature):
         min_weight, max_weight = quantization.get_ft_weight_bounds(
             self.EXPORT_WEIGHT_DTYPE
         )
+
+        if self.hier_factors:
+            p_view = p_data_fp32.view(
+                self.NUM_STATES, self.NUM_KING_BUCKETS, self.NUM_PLANES, -1
+            )
+            vg = self.virtual_weight.data.view(1, 1, self.NUM_PLANES, -1)
+            vk = self.virtual_king_weight.data.view(
+                1, self.NUM_KING_BUCKETS, self.NUM_PLANES, -1
+            )
+            vb = self.virtual_block_weight.data.view(
+                self.NUM_STATES, 1, self.NUM_PLANES, -1
+            )
+            p_view.add_(vg)
+            p_view.add_(vk)
+            p_view.add_(vb)
+            p_view.clamp_(min_weight, max_weight)
+            p_view.sub_(vb)
+            p_view.sub_(vk)
+            p_view.sub_(vg)
+            return
 
         virtual_params = self.virtual_weight.data
 
@@ -125,6 +203,11 @@ class K32H3(InputFeature):
             ]
             export[dst_king + ksq] = coalesced[own_king_src + ksq]
 
+        for block, plane, slot in self.EXTRA_PAWNS:
+            export.view(3, 32, 11, 64, -1)[0, :, slot] = coalesced.view(
+                3, 32, self.NUM_PT, 64, -1
+            )[block, :, plane]
+
         return export
 
     @torch.no_grad()
@@ -159,5 +242,28 @@ class K32H3(InputFeature):
             ]
             expanded[dst_offset + 11 * 64 + ksq] = 0
 
+        for block, plane, slot in self.EXTRA_PAWNS:
+            rows = expanded.view(3, 32, self.NUM_PT, 64, -1)
+            rows[block, :, plane] = rows[0, :, slot]
+            rows[0, :, slot].zero_()
+
         self.weight.data.copy_(expanded)
         self.zero_virtual_weights()
+
+
+class K32H3P(K32H3):
+    """Split enemy pawns by how many sides still have a bishop or knight.
+
+    Keep regular training strides (including the hierarchical factors). Pack
+    the three additional planes into impossible heavy-piece slots in H0 at export.
+    """
+
+    HASH = 0xAB5031E6
+    FEATURE_NAME = "K32H3P^"
+    INPUT_FEATURE_NAME = "K32H3P"
+    NUM_PT = 14
+    NUM_PLANES = NUM_PT * K32H3.NUM_SQ
+    NUM_INPUTS = NUM_PLANES * K32H3.NUM_BUCKETS
+    NUM_INPUTS_VIRTUAL = NUM_PLANES
+    # (training block, training plane, exported H0 plane)
+    EXTRA_PAWNS = ((0, 12, 6), (1, 12, 7), (1, 13, 8))

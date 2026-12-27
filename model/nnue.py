@@ -47,6 +47,14 @@ def remap_tablebase_score(
     return torch.where(is_mate, remapped_score, score)
 
 
+def _score_curve(score, offset, scaling):
+    return 0.5 * (
+        1.0
+        + ((score - offset) / scaling).sigmoid()
+        - ((-score - offset) / scaling).sigmoid()
+    )
+
+
 def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
     score = remap_tablebase_score(
         score,
@@ -55,15 +63,20 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
         decay=loss_params.tb_remap_decay,
     )
 
-    # convert the network and search scores to an estimate match result
-    # based on the win_rate_model, with scalings and offsets optimized
-    q = (scorenet - loss_params.in_offset) / loss_params.in_scaling
-    qm = (-scorenet - loss_params.in_offset) / loss_params.in_scaling
-    qf = 0.5 * (1.0 + q.sigmoid() - qm.sigmoid())
-
-    s = (score - loss_params.out_offset) / loss_params.out_scaling
-    sm = (-score - loss_params.out_offset) / loss_params.out_scaling
-    pf = 0.5 * (1.0 + s.sigmoid() - sm.sigmoid())
+    # The loader stores the source in the tens digit, preserving outcome 2
+    # for search-tree samples without a game result.
+    source = torch.floor(outcome / 10.0)
+    outcome = outcome - 10.0 * source
+    qf = _score_curve(scorenet, loss_params.in_offset, loss_params.in_scaling)
+    pf = _score_curve(score, loss_params.out_offset, loss_params.out_scaling)
+    if loss_params.target_mode == "dual_pf":
+        bt4 = _score_curve(
+            score, loss_params.bt4_out_offset, loss_params.bt4_out_scaling
+        )
+        ltc = _score_curve(
+            score, loss_params.ltc_out_offset, loss_params.ltc_out_scaling
+        )
+        pf = torch.where(source == 0, bt4, torch.where(source == 2, ltc, pf))
 
     # blend that eval based score with the actual game outcome
     # (search-tree samples, outcome > 1, have none and use the score alone)
@@ -243,6 +256,56 @@ class NNUE(nn.Module):
                     "weight_decay": ft_wd,
                 }
             )
+
+        # Scale hierarchical virtual factor LRs so total effective AdamW step matches baseline.
+        hier_mult = optimizer_config.hier_virtual_lr_mult
+        if any(getattr(f, "hier_factors", False) for f in self.model.input.features):
+            k32_global_ids = set()
+            k32_sub_ids = set()
+            threat_sub_ids = set()
+            pp_sub_ids = set()
+            for f in self.model.input.features:
+                if not getattr(f, "hier_factors", False):
+                    continue
+                fname = type(f).__name__
+                if fname in ("K32H3", "K32H3P"):
+                    k32_global_ids.add(id(f.virtual_weight))
+                    k32_sub_ids.add(id(f.virtual_king_weight))
+                    k32_sub_ids.add(id(f.virtual_block_weight))
+                elif fname == "FullThreats":
+                    for w, _ in f.virtual_factors():
+                        threat_sub_ids.add(id(w))
+                elif fname == "PP3Wide":
+                    for w, _ in f.virtual_factors():
+                        pp_sub_ids.add(id(w))
+            handled = k32_global_ids | k32_sub_ids | threat_sub_ids | pp_sub_ids
+            if handled:
+                vrows = train_params[1]["params"]
+                train_params[1]["params"] = [p for p in vrows if id(p) not in handled]
+                k32_global_mult = max(0.25, 1.0 - 2.0 * hier_mult)
+                train_params.append(
+                    {
+                        "params": [p for p in vrows if id(p) in k32_global_ids],
+                        "lr": LRs[0] * k32_global_mult,
+                        "weight_decay": virtual_ft_wd,
+                    }
+                )
+                train_params.append(
+                    {
+                        "params": [
+                            p for p in vrows if id(p) in k32_sub_ids | pp_sub_ids
+                        ],
+                        "lr": LRs[0] * hier_mult,
+                        "weight_decay": virtual_ft_wd,
+                    }
+                )
+                train_params.append(
+                    {
+                        "params": [p for p in vrows if id(p) in threat_sub_ids],
+                        "lr": LRs[0] * threat_mult * hier_mult,
+                        "weight_decay": virtual_ft_wd,
+                    }
+                )
 
         # Merge the param groups with the identical (lr, weight_decay).
         from collections import defaultdict

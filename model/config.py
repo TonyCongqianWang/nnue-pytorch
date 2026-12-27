@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Annotated
+from typing import Annotated, Literal
 
 import tyro
 from tyro.conf import OmitArgPrefixes
@@ -118,6 +118,12 @@ class LossParams:
     """Tablebase score remapping scale value (default=20000.0)"""
     tb_remap_decay: float = 0.85
     """Tablebase score remapping decay parameter (default=0.8)"""
+    target_mode: Literal["official", "dual_pf"] = "official"
+    """Use one score curve or separate BT4, BT6/tablebase and LTC curves."""
+    bt4_out_offset: float = 289.1258344152218
+    bt4_out_scaling: float = 379.98724077106635
+    ltc_out_offset: float = 0.0
+    ltc_out_scaling: float = 170.0
 
 
 @dataclass(kw_only=True)
@@ -128,6 +134,10 @@ class NNUEConfig(FeatureConfig):
     """Whether to use fake quantization with STE for weights during training."""
     fake_quant_warmup_steps: int = 0
     """Train without fake quantization (activations and weights) for the first N steps."""
+    anchor_wd: float = 0.0
+    """L2-SP pull toward the parameters at the start of fine-tuning."""
+    anchor_scope: Literal["partial", "full"] = "partial"
+    """Anchor virtual FT and layer-stack weights, or all non-bias weights."""
     init_seed: int = -1
     """Seed torch right before the model is built, so the initialization is reproducible; -1 leaves it unseeded."""
 

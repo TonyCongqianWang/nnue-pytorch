@@ -8,11 +8,13 @@ import tyro
 from .full_threats import FullThreats
 from .input_feature import InputFeature
 from .k32h3 import K32H3
+from .piece_counts import PieceCounts
 from .pp_3wide import PP3Wide
 
 _FEATURE_COMPONENTS: dict[str, type[InputFeature]] = {
     "K32H3^": K32H3,
     "Full_Threats": FullThreats,
+    "PieceCounts": PieceCounts,
     "PP_3Wide": PP3Wide,
 }
 
@@ -57,6 +59,7 @@ __all__ = [
     "FullThreats",
     "InputFeature",
     "PP3Wide",
+    "PieceCounts",
     "add_feature_args",
     "get_available_features",
     "get_feature_cls",

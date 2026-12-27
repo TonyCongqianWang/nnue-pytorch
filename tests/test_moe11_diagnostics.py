@@ -151,6 +151,8 @@ def test_bias_comparison_uses_same_lambda_and_leaves_controller_unchanged(
     torch.manual_seed(33)
     nnue = make_nnue(
         moe_compare_bias_multiplier=0.5,
+        moe_rank_interval=1,
+        moe_eval_only_bias=True,
         moe_validation_bias_multipliers="0,0.75,0.85",
         moe11_candidates=4,
         moe11_exploration=0.0,
@@ -197,6 +199,10 @@ def test_bias_comparison_uses_same_lambda_and_leaves_controller_unchanged(
     monkeypatch.setattr(moe11, "CONTEXTS", 10)
     diagnostics.finish(1, 10)
     settings = json.loads(diagnostics.settings_path.read_text())
+    entry = settings["validation_bias_history"][0]
+    assert entry["last_rank_update_step"] == 1
+    assert entry["experts"][0]["rank_target"] == router.rank_target[0].item()
+    assert entry["experts"][0]["raw_traffic_ema"] == router.raw_traffic_ema[0].item()
     assert settings["validation_bias_history"][0]["experts"][0][
         "comparison_primary_count"
     ] == len(batch[-1])

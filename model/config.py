@@ -62,7 +62,7 @@ class ModelConfig(LayerStacksConfig):
     moe11_bias_decay: Annotated[
         float, tyro.conf.arg(name="moe-bias-decay", aliases=("--moe11-bias-decay",))
     ] = 1.0
-    """Multiplier on persistent bias before a training solve."""
+    """Retention of the previous bias before the solve or evaluation-only EMA update."""
     moe11_bias_update_rate: Annotated[
         float,
         tyro.conf.arg(
@@ -101,6 +101,10 @@ class ModelConfig(LayerStacksConfig):
     """Shared jitter scale for training dispatch and routing loss. Zero disables it."""
     moe_balance_jitter_distribution: Literal["uniform", "gaussian"] = "uniform"
     """Uniform uses the scale as its half-width. Gaussian uses it as its standard deviation."""
+    moe_rank_interval: int = 0
+    """Reassign power-law targets after this many training batches. Zero keeps fixed ranks."""
+    moe_rank_half_life: int = 8192
+    """Half-life in training batches of the raw routing traffic used for ranking."""
     moe_balance_power: float = BALANCE_POWER
     """Exponent applied to the one-based expert rank to set target traffic."""
     moe11_probe_seed: Annotated[
@@ -155,6 +159,12 @@ class ModelConfig(LayerStacksConfig):
             not self.moe11_balance or self.moe11_dispatch != "batch"
         ):
             raise ValueError("MoE balance jitter requires batch balancing")
+        if self.moe_rank_interval < 0 or self.moe_rank_half_life <= 0:
+            raise ValueError(
+                "MoE ranking requires a nonnegative interval and positive half-life"
+            )
+        if self.moe_rank_interval and not self.moe11_balance:
+            raise ValueError("MoE ranking requires balancing")
         if not math.isfinite(self.moe_balance_power) or self.moe_balance_power > 0:
             raise ValueError("MoE balance power must be finite and nonpositive")
         if self.ls_remap_data or self.ls_remap_table:

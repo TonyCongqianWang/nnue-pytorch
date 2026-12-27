@@ -1152,3 +1152,44 @@ def test_exhaustive_lut_serialization_and_expert_permutation(shared_factorizer):
     old_h3[4:8] = header_hash.to_bytes(4, "little")
     with pytest.raises(ValueError, match="Expected"):
         NNUEReader(io.BytesIO(old_h3), "K32H3^", cfg)
+
+
+def test_dynamic_ranks_follow_raw_traffic_across_checkpoint_and_validation():
+    router = make_nnue(
+        moe_experts=128,
+        moe_eval_only_bias=True,
+        moe_rank_interval=2,
+        moe_rank_half_life=1,
+        moe11_bias_decay=0.8,
+        moe11_bias_update_rate=0.1,
+        moe_balance_power=-0.7,
+    ).model.router
+    initial = router.rank_target.clone()
+    logits = torch.zeros(16, 128)
+    logits[:, 73] = 1
+    router.bias.copy_(torch.linspace(-1, 1, 128))
+    bias = router.bias.clone()
+    _, solved, *_ = router.select(logits, training=True)
+    assert not router.last_starting_bias.any()
+    torch.testing.assert_close(router.bias, 0.72 * bias + 0.1 * solved)
+    assert torch.equal(router.rank_target, initial)
+    baseline = torch.zeros_like(initial)
+    baseline[73] = 1
+    torch.testing.assert_close(router.raw_traffic_ema, (router.uniform + baseline) / 2)
+    state = copy.deepcopy(router.state_dict())
+    router.select(logits, training=False)
+    assert state["_extra_state"] == router.get_extra_state()
+    restored = make_nnue(moe_experts=128).model.router
+    restored.load_state_dict(state)
+    for r in (router, restored):
+        r.select(logits, training=True)
+        assert r.rank_target.argmax() == 73
+        assert torch.equal(r.rank_target.sort(descending=True).values, initial)
+        torch.testing.assert_close(r.raw_traffic_ema, 0.25 * r.uniform + 0.75 * baseline)
+    restored.load_state_dict(router.state_dict())
+    assert torch.equal(restored.rank_target, router.rank_target)
+    logits[:, 4] = 2
+    restored.select(logits, training=True)
+    assert restored.rank_target.argmax() == 73
+    restored.select(logits, training=True)
+    assert restored.rank_target.argmax() == 4

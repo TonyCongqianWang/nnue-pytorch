@@ -21,6 +21,9 @@ def ddp_worker(rank, store, checkpoint, balance_jitter, distribution):
                 moe11_candidates=4,
                 moe11_exploration=0.0,
                 moe11_bias_decay=0.998,
+                moe_eval_only_bias=True,
+                moe_rank_interval=2,
+                moe_rank_half_life=3,
                 moe11_alpha=3.6,
                 moe_balance_strength=0.55,
                 moe_balance_jitter=balance_jitter,
@@ -84,6 +87,8 @@ def ddp_worker(rank, store, checkpoint, balance_jitter, distribution):
         for buffer in [
             router.bias,
             router.last_dispatch_bias,
+            router.raw_traffic_ema,
+            router.rank_target,
             router.primary_counts,
             router.probe_counts,
         ]:
@@ -113,7 +118,14 @@ def ddp_worker(rank, store, checkpoint, balance_jitter, distribution):
         for a, b in zip(new.model.model.parameters(), trainer.model.model.parameters()):
             torch.testing.assert_close(a, b, rtol=0, atol=0)
         resumed_router = new.model.model.router
-        for name in ("bias", "primary_counts", "probe_counts", "traffic_ema"):
+        for name in (
+            "bias",
+            "primary_counts",
+            "probe_counts",
+            "traffic_ema",
+            "raw_traffic_ema",
+            "rank_target",
+        ):
             torch.testing.assert_close(
                 getattr(resumed_router, name), getattr(router, name)
             )

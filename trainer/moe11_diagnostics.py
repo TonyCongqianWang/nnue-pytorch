@@ -179,6 +179,19 @@ class RoutingDiagnostics:
                 ],
             }
         )
+        if self.router.rank_interval:
+            history[-1]["last_rank_update_step"] = (
+                self.router.probe_step
+                // self.router.rank_interval
+                * self.router.rank_interval
+            )
+            for expert, raw, target in zip(
+                history[-1]["experts"],
+                self.router.raw_traffic_ema.tolist(),
+                self.router.rank_target.tolist(),
+                strict=True,
+            ):
+                expert.update(raw_traffic_ema=raw, rank_target=target)
         if self.router.compare_bias_multiplier is not None:
             history[-1]["comparison_bias_multiplier"] = (
                 self.router.compare_bias_multiplier

@@ -74,6 +74,8 @@ class NNUEModel(nn.Module):
                 bias_decay=config.moe11_bias_decay,
                 bias_update_rate=config.moe11_bias_update_rate,
                 balance_power=config.moe_balance_power,
+                rank_interval=config.moe_rank_interval,
+                rank_half_life=config.moe_rank_half_life,
                 balance_strength=config.moe_balance_strength,
                 balance_max_strength=config.moe_balance_max_strength,
                 eval_only_bias=config.moe_eval_only_bias,

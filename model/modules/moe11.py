@@ -93,6 +93,8 @@ class JointRouter(nn.Module):
     compare_bias_multiplier: float | None = None
     extra_bias_multipliers: tuple[float, ...] = ()
     inference_bias_multiplier: float = 1.0
+    rank_interval: int = 0
+    rank_half_life: int = 8192
 
     @property
     def validation_biases(self):
@@ -121,6 +123,8 @@ class JointRouter(nn.Module):
         bias_decay: float = 1.0,
         bias_update_rate: float = 0.1,
         balance_power: float = BALANCE_POWER,
+        rank_interval: int = 0,
+        rank_half_life: int = 8192,
         balance_strength: float = BALANCE_STRENGTH,
         balance_max_strength: float = BALANCE_MAX_STRENGTH,
         eval_only_bias: bool = False,
@@ -160,6 +164,8 @@ class JointRouter(nn.Module):
         self.register_buffer(
             "uniform", torch.full((num_experts,), 1 / num_experts), persistent=False
         )
+        self.rank_interval = rank_interval
+        self.rank_half_life = rank_half_life
         self._init_controller_diagnostics(balance_power)
         self._init_bias_diagnostics()
         self.register_buffer("traffic_ema", self.uniform.clone())
@@ -179,6 +185,7 @@ class JointRouter(nn.Module):
             .pow(balance_power)
         )
         self.register_buffer("rank_target", target / target.sum(), persistent=False)
+        self.register_buffer("raw_traffic_ema", self.uniform.clone(), persistent=False)
         for name in (
             "last_baseline_traffic",
             "last_requested_traffic",
@@ -228,7 +235,7 @@ class JointRouter(nn.Module):
             self._init_bias_diagnostics()
 
     def get_extra_state(self):
-        return {
+        state = {
             "schema": SCHEMA_HASH,
             "num_experts": self.num_experts,
             "feature_hash": self.feature_hash,
@@ -247,6 +254,17 @@ class JointRouter(nn.Module):
             "balance_jitter_distribution": self.balance_jitter_distribution,
         }
 
+        if self.rank_interval:
+            # Conversion constructs the model without training options. Keep the
+            # active permutation and EMA together with the saved batch counter.
+            state.update(
+                rank_interval=self.rank_interval,
+                rank_half_life=self.rank_half_life,
+                raw_traffic_ema=self.raw_traffic_ema.tolist(),
+                rank_target=self.rank_target.tolist(),
+            )
+        return state
+
     def set_extra_state(self, state):
         if (state["schema"], state["feature_hash"]) != (SCHEMA_HASH, self.feature_hash):
             raise ValueError("MOE11 checkpoint routing or feature schema mismatch")
@@ -254,6 +272,12 @@ class JointRouter(nn.Module):
             raise ValueError("MOE11 checkpoint expert count mismatch")
         self.seed = state["seed"]
         self.probe_step = state["probe_step"]
+        if state.get("rank_interval"):
+            self.rank_interval = state["rank_interval"]
+            self.rank_half_life = state["rank_half_life"]
+            for name in ("raw_traffic_ema", "rank_target"):
+                buf = getattr(self, name)
+                buf.copy_(buf.new_tensor(state[name]))
         self.score_range = state.get("score_range", 0.0)
         self.bias_span = state.get("bias_span", 4.0)
         self.z_loss_weight = state.get("z_loss_weight", 0.0)
@@ -335,6 +359,16 @@ class JointRouter(nn.Module):
             self.last_requested_traffic.copy_(target)
         return center(solved)
 
+    def _update_ranking(self, raw_traffic: Tensor, step: int):
+        gain = 1 - 2 ** (-1 / self.rank_half_life)
+        self.raw_traffic_ema.lerp_(raw_traffic, gain)
+        if step % self.rank_interval == 0:
+            # Keep the previous order for exact ties. Only the next solve sees
+            # the new targets. No expert parameters or optimizer state move.
+            shares, prior = self.rank_target.sort(descending=True, stable=True)
+            order = self.raw_traffic_ema[prior].argsort(descending=True, stable=True)
+            self.rank_target.scatter_(0, prior[order], shares)
+
     @torch.compiler.disable
     @torch.no_grad()
     def select(self, logits: Tensor, training: bool):
@@ -408,7 +442,17 @@ class JointRouter(nn.Module):
                     explore[:, None], random_id[:, None], challengers
                 )
         if training:
-            counts = torch.zeros_like(self.primary_counts).repeat(2, 1)
+            # The batch solver already broadcasts global raw traffic when
+            # starting from zero without jitter. Otherwise count it separately.
+            count_raw = self.rank_interval and (
+                not self.eval_only_bias or noise is not None
+            )
+            counts = torch.zeros_like(self.primary_counts).repeat(
+                3 if count_raw else 2, 1
+            )
+            if count_raw:
+                raw_ids = logits.argmax(dim=1)
+                counts[2].scatter_add_(0, raw_ids, torch.ones_like(raw_ids))
             counts[0].scatter_add_(0, primary, torch.ones_like(primary))
             probes = challengers.flatten()
             counts[1].scatter_add_(0, probes, torch.ones_like(probes))
@@ -425,7 +469,14 @@ class JointRouter(nn.Module):
             self.last_dispatch_bias.copy_(dispatch)
             self.last_starting_bias.copy_(persistent)
             self.last_solved_bias.copy_(solved)
-            history = self.bias if self.eval_only_bias else persistent
+            if self.rank_interval:
+                raw = (
+                    counts[2].float() / counts[2].sum()
+                    if count_raw
+                    else self.last_baseline_traffic
+                )
+                self._update_ranking(raw, step)
+            history = self.bias * self.bias_decay if self.eval_only_bias else persistent
             self.bias.copy_(center(history.lerp(solved, self.bias_update_rate)))
             self.probe_step += 1
         forced = primary != logits.argmax(dim=1)

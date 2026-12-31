@@ -65,6 +65,14 @@ NNUE_API SparseBatchStream* NNUE_CDECL create_sparse_batch_stream(const char*   
                                                                   DataloaderHllConfig  hll_config,
                                                                   DataloaderIOConfig   io_config);
 
+NNUE_API SparseBatchStream* NNUE_CDECL create_tagged_batch_stream(
+  const char* features, const char* keys, int concurrency, int file_count,
+  const char* const* paths, int batch_size, int count, const DataloaderSource* sources,
+  DataloaderDDPConfig ddp, DataloaderHllConfig hll, DataloaderIOConfig io);
+NNUE_API bool NNUE_CDECL set_source_weights(SparseBatchStream*, const double*, int);
+// Per source: fill ns, rows eligible for random thinning, random rejects, piece-count rejects.
+NNUE_API void NNUE_CDECL get_source_stats(SparseBatchStream*, std::uint64_t*, int);
+
 NNUE_API void NNUE_CDECL         destroy_sparse_batch_stream(SparseBatchStream* stream);
 NNUE_API SparseBatch* NNUE_CDECL fetch_next_sparse_batch(SparseBatchStream* stream);
 

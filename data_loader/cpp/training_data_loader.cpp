@@ -566,7 +566,8 @@ SparseBatch::SparseBatch(const IFeatureExtractor&               fs,
     max_active_features       = fs.max_active_features();
     num_active_white_features = 0;
     num_active_black_features = 0;
-    const std::size_t floats  = std::size_t(size) * 3;
+    const bool tagged = size && entries.front().source_id >= 0;
+    const std::size_t floats  = std::size_t(size) * (tagged ? 4 : 3);
     const std::size_t ints    = packed_capacity(size, max_active_features);
 
     if (m_buffer_pool)
@@ -584,6 +585,8 @@ SparseBatch::SparseBatch(const IFeatureExtractor&               fs,
     outcome  = m_float_block + size;
     score    = m_float_block + 2 * size;
     packed   = m_int_block;
+    if (tagged)
+        source_ids = m_float_block + 3 * size;
 
     // Black IDs and layer-stack indices are parked in the tail of the buffer
     // and moved behind the white IDs once the white count is known.
@@ -617,7 +620,7 @@ SparseBatch::~SparseBatch() {
     {
         m_buffer_pool->release(
           {std::unique_ptr<float[]>(m_float_block), std::unique_ptr<int[]>(m_int_block)},
-          std::size_t(size) * 3, packed_capacity(size, max_active_features));
+          std::size_t(size) * (source_ids ? 4 : 3), packed_capacity(size, max_active_features));
     }
     else
     {
@@ -629,7 +632,10 @@ SparseBatch::~SparseBatch() {
 void SparseBatch::fill_targets(int i, const TrainingDataEntry& e) {
     is_white[i] = static_cast<float>(e.pos.sideToMove() == Color::White);
     // Search-tree samples have no result: outcome 2 makes the loss use the score alone.
-    outcome[i]  = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
+    if (source_ids)
+        source_ids[i] = e.source_id;
+    const bool has_result = source_ids ? e.has_outcome : e.ply != TREE_SAMPLE_PLY;
+    outcome[i]  = has_result ? (e.result + 1.0f) / 2.0f : 2.0f;
     score[i]    = e.score;
 }
 
@@ -675,7 +681,8 @@ FeaturedBatchStream::FeaturedBatchStream(
   int                                           rank,
   int                                           world_size,
   nnue::UniquePositionCounter*                  counter,
-  DataloaderIOConfig                            io_config) :
+  DataloaderIOConfig                            io_config,
+  std::unique_ptr<training_data::BasicSfenInputStream> input) :
     BaseType(calculate_num_reader_threads(concurrency, batch_size),
              filenames,
              cyclic,
@@ -684,7 +691,7 @@ FeaturedBatchStream::FeaturedBatchStream(
              rank,
              world_size,
              io_config,
-             calculate_num_worker_threads(concurrency, batch_size)),
+             calculate_num_worker_threads(concurrency, batch_size), std::move(input)),
     m_feature_set(std::move(feature_set)),
     m_ls_keys(std::move(ls_keys)),
     m_batch_size(batch_size),
@@ -696,7 +703,7 @@ FeaturedBatchStream::FeaturedBatchStream(
     // normally exist at a time. Recycle that working set without growing a
     // process-global cache or keeping buffers alive after the stream closes.
     m_buffer_pool = std::make_shared<SparseBatchBufferPool>(
-      std::size_t(batch_size) * 3,
+      std::size_t(batch_size) * (filenames.empty() ? 4 : 3),
       packed_capacity(batch_size, m_feature_set->max_active_features()),
       std::size_t(m_batch_queue_capacity) + m_num_workers.load() + 1);
     m_stop_flag.store(false);
@@ -897,8 +904,9 @@ FenBatch* FenBatchStream::next() {
     return nullptr;
 }
 
-std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkipConfig config) {
-    if (!config.filtered && !config.wld_filtered && config.random_fen_skipping <= 0
+std::function<bool(const TrainingDataEntry&)> make_skip_predicate(
+  DataloaderSkipConfig config, const DataloaderSource* source, FilterCounts* counts) {
+    if (!source && !config.filtered && !config.wld_filtered && config.random_fen_skipping <= 0
         && config.early_fen_skipping < 0 && config.soft_early_fen_skipping <= 0
         && config.decided_score <= 0)
     {
@@ -912,6 +920,9 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         skip_prob = double(config.random_fen_skipping) / (config.random_fen_skipping + 1);
         random_skip_threshold = static_cast<uint64_t>(skip_prob * static_cast<double>(~0ULL));
     }
+
+    if (source)
+        random_skip_threshold = static_cast<uint64_t>(source->random_reject * static_cast<double>(~0ULL));
 
     // --- Precompute 5-Point Spline PC LUT ---
     std::array<double, 33> target_pc_weights_lut{};
@@ -1020,13 +1031,19 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
 
     // Mutable state is captured, so every thread must use its own copy of the predicate.
     // This runs for every decoded position, where thread_local lookups are too slow.
-    return [config, random_skip_threshold, tree_sample_skip_threshold, decided_skip_threshold,
+    return [config, counts, eligible = 0u, random_rejected = 0u, pc_rejected = 0u,
+            tagged = source != nullptr,
+            use_pc = !source || source->piece_count_filter,
+            tree = source && !source->has_outcome,
+            random_skip_threshold, tree_sample_skip_threshold, decided_skip_threshold,
             target_pc_weights_lut, target_pc_weights_total,
             early_ply_accept_prob = std::move(early_ply_accept_prob),
             prng = rng::SplitMix64(), last_ply = -1, last_score = VALUE_NONE, alpha = 1.0,
             pc_history_all = std::array<double, 33>{}, pc_history_all_total = 0.0,
             step_count = uint64_t(0)](const TrainingDataEntry& e) mutable {
-        if (e.ply == TREE_SAMPLE_PLY)
+        if (tagged && !step_count && prng.state == 0)
+            prng.state = std::random_device{}();
+        if (!tagged && e.ply == TREE_SAMPLE_PLY)
             return e.score == VALUE_NONE || prng() < tree_sample_skip_threshold;
 
         // skip when score 0 was used as placeholder
@@ -1034,7 +1051,7 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         // Game was not a draw and
         // last valid score was somewhat large
 
-        bool skip_placeholder_zero = e.ply > last_ply && last_score != VALUE_NONE
+        bool skip_placeholder_zero = !tree && e.ply > last_ply && last_score != VALUE_NONE
                                   && std::abs(last_score) > 100 && e.result != 0 && e.score == 0;
 
         last_ply = e.ply;
@@ -1051,8 +1068,20 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         if (e.ply <= config.early_fen_skipping)
             return true;
 
-        if (config.random_fen_skipping && (prng() < random_skip_threshold))
+        // Publish complete blocks per decoder to keep atomics off the hot path.
+        if (counts && eligible++ == 4096)
+        {
+            counts->eligible.fetch_add(4096, std::memory_order_relaxed);
+            counts->random_rejected.fetch_add(random_rejected, std::memory_order_relaxed);
+            counts->pc_rejected.fetch_add(pc_rejected, std::memory_order_relaxed);
+            eligible = 1;
+            random_rejected = pc_rejected = 0;
+        }
+        if (random_skip_threshold && prng() < random_skip_threshold)
+        {
+            ++random_rejected;
             return true;
+        }
         if (config.filtered && (e.isCapturingMove() || e.isInCheck()))
             return true;
 
@@ -1084,6 +1113,9 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
                 return true;
             }
         }
+
+        if (!use_pc)
+            return false;
 
         // Dynamic Piece Count Filter
         const int pc = e.pos.piecesBB().count();
@@ -1118,7 +1150,9 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
                     }
                 }
             }
-            if (found_valid && min_ratio > 0.0)
+            // Tree rows already have independent random thinning. Correct the
+            // overrepresented material bins without the game filter's 97.5% floor.
+            if (!tree && found_valid && min_ratio > 0.0)
             {
                 alpha = (1.0 - max_pc_skip_rate) / min_ratio;
             }
@@ -1143,10 +1177,16 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
 
         accept_prob = std::clamp(accept_prob, 0.0, 1.0);
 
+        if (tagged && accept_prob == 0.0)
+        {
+            ++pc_rejected;
+            return true;
+        }
         uint64_t reject_threshold =
           static_cast<uint64_t>((1.0 - accept_prob) * static_cast<double>(~0ULL));
         if (prng() < reject_threshold)
         {
+            ++pc_rejected;
             return true;
         }
 

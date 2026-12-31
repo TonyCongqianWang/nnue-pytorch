@@ -407,6 +407,7 @@ class NNUE(nn.Module):
             _outcome,
             _score,
             layer_stack_indices,
+            *_metadata,
         ) = batch
         scorenet = self.model(
             us,

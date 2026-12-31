@@ -18,6 +18,12 @@ class TrainingConfig:
     datasets: Positional[tuple[str, ...]] = ()
     """Training datasets (.binpack). Interleaved at chunk level if multiple specified. Same data is used for training and validation if no validation data is specified."""
 
+    sources: str | None = None
+    """JSON source settings for tag::path training inputs. Bare paths use the default tag."""
+
+    source_steps: int | None = None
+    """Optimizer update horizon for source nodes, including checkpoint history."""
+
     validation_datasets: UseAppendAction[tuple[str, ...]] = ()
     """Validation data to use for validation instead of the training data."""
 

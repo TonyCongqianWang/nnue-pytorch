@@ -94,6 +94,8 @@ def create_sparse_batch_stream(
     hll_config: DataloaderHllConfig | None = None,
     io_config: DataloaderIOConfig | None = None,
     ls_keys: str = DEFAULT_LS_KEYS,
+    mix=None,
+    weights=None,
 ) -> ctypes.c_void_p:
     if ddp_config is None:
         rank, world_size = _get_ddp_rank_and_world_size()
@@ -102,6 +104,27 @@ def create_sparse_batch_stream(
         hll_config = DataloaderHllConfig()
     if io_config is None:
         io_config = DataloaderIOConfig()
+
+    if mix is not None:
+        if not cyclic:
+            raise ValueError("Tagged sampling requires cyclic input")
+        sources = mix.native(concurrency, batch_size, io_config, weights)
+        handle = c_lib.dll.create_tagged_batch_stream(
+            feature_set,
+            ls_keys.encode(),
+            concurrency,
+            len(mix.paths),
+            _to_c_str_array(mix.paths),
+            batch_size,
+            len(sources),
+            sources,
+            CDataloaderDDPConfig(ddp_config),
+            CDataloaderHllConfig(hll_config),
+            CDataloaderIOConfig(io_config),
+        )
+        if not handle:
+            raise RuntimeError("Tagged loader stream creation failed")
+        return handle
 
     handle = c_lib.dll.create_sparse_batch_stream(
         feature_set,
@@ -119,6 +142,20 @@ def create_sparse_batch_stream(
     if not handle:
         raise RuntimeError("data loader stream creation failed — stale .so?")
     return handle
+
+
+def set_source_weights(handle, weights):
+    values = (ctypes.c_double * len(weights))(*weights)
+    if not c_lib.dll.set_source_weights(handle, values, len(weights)):
+        raise RuntimeError("Cannot update source weights")
+
+
+def source_stats(handle, count):
+    values = (ctypes.c_uint64 * (4 * count))()
+    c_lib.dll.get_source_stats(handle, values, count)
+    return [
+        (ns * 1e-9, rows, rand, pc) for ns, rows, rand, pc in zip(*[iter(values)] * 4)
+    ]
 
 
 def destroy_sparse_batch_stream(stream: ctypes.c_void_p):

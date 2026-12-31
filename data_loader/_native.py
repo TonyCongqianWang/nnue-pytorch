@@ -13,6 +13,7 @@ from .config import (
     CDataloaderIOConfig,
     CDataloaderSkipConfig,
 )
+from .sources import CSource
 
 
 class SparseBatch(ctypes.Structure):
@@ -28,27 +29,22 @@ class SparseBatch(ctypes.Structure):
         # Feature IDs, packed: white offsets [size + 1], black offsets [size + 1], white IDs,
         # black IDs, layer-stack indices [size].
         ("packed", ctypes.POINTER(ctypes.c_int)),
+        ("source_ids", ctypes.POINTER(ctypes.c_float)),
     ]
 
     def get_tensors(
         self,
         device: str | torch.device,
         use_pinned_memory: bool = False,
-    ) -> tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ]:
+    ) -> tuple[torch.Tensor, ...]:
         size = self.size
         max_active = self.max_active_features
 
-        # is_white, outcome, score (3 * size floats)
+        # is_white, outcome, score and optionally the per-row source ID
         float_block_cpu = torch.from_numpy(
-            np.ctypeslib.as_array(self.is_white, shape=(size * 3,))
+            np.ctypeslib.as_array(
+                self.is_white, shape=(size * (4 if self.source_ids else 3),)
+            )
         )
         float_block_gpu = copy_to_device(float_block_cpu, device, use_pinned_memory)
         int_block_gpu = move_indices(
@@ -81,7 +77,7 @@ class SparseBatch(ctypes.Structure):
             them = 1.0 - us
             layer_stack_index = layer_stack_index_i32.to(dtype=torch.int64)
 
-        return (
+        batch = (
             us,
             them,
             white_indices,
@@ -90,6 +86,9 @@ class SparseBatch(ctypes.Structure):
             score,
             layer_stack_index,
         )
+        if self.source_ids:
+            return (*batch, float_block_gpu[3 * size :].long())
+        return batch
 
 
 class Fen(ctypes.Structure):
@@ -210,6 +209,28 @@ class CDataLoaderAPI:
             CDataloaderHllConfig,
             CDataloaderIOConfig,
         ]
+
+        self.dll.create_tagged_batch_stream.restype = ctypes.c_void_p
+        self.dll.create_tagged_batch_stream.argtypes = [
+            *self.dll.create_sparse_batch_stream.argtypes[:6],
+            ctypes.c_int,
+            ctypes.POINTER(CSource),
+            CDataloaderDDPConfig,
+            CDataloaderHllConfig,
+            CDataloaderIOConfig,
+        ]
+        self.dll.set_source_weights.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_double),
+            ctypes.c_int,
+        ]
+        self.dll.set_source_weights.restype = ctypes.c_bool
+        self.dll.get_source_stats.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint64),
+            ctypes.c_int,
+        ]
+        self.dll.get_source_stats.restype = None
 
         # EXPORT void CDECL destroy_sparse_batch_stream(Stream<SparseBatch>* stream)
         self.dll.destroy_sparse_batch_stream.argtypes = [ctypes.c_void_p]

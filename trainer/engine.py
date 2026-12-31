@@ -208,6 +208,7 @@ class SimpleTrainer:
                 _outcome,
                 _score,
                 layer_stack_indices,
+                *_metadata,
             ) = batch
             quantize = self.global_step >= self.model.config.fake_quant_warmup_steps
             scorenet = self._ddp_model(

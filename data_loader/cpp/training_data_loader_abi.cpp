@@ -1,3 +1,4 @@
+#include "tagged_stream.h"
 #include "training_data_loader_internal.h"
 #include "training_data_loader_abi.h"
 
@@ -235,4 +236,37 @@ NNUE_API std::size_t NNUE_CDECL get_io_stats(SparseBatchStream*   stream,
                                              std::size_t          max_files) {
     auto* s = reinterpret_cast<FeaturedBatchStream*>(stream);
     return s->get_io_stats(out, max_files);
+}
+
+NNUE_API SparseBatchStream* NNUE_CDECL create_tagged_batch_stream(
+  const char* features, const char* keys, int concurrency, int file_count,
+  const char* const* paths, int batch_size, int count, const DataloaderSource* sources,
+  DataloaderDDPConfig ddp, DataloaderHllConfig hll, DataloaderIOConfig io) try {
+    auto feature = get_feature(features);
+    auto ls_keys = get_layer_stack_keys(keys);
+    if (!feature || !ls_keys || count < 1 || count > INT16_MAX || batch_size < 1)
+        return nullptr;
+    auto counter = std::make_unique<nnue::UniquePositionCounter>(
+      hll.initial_hll, hll.initial_hll_size, hll.initial_total, hll.initial_preskip);
+    int builders = std::max(1, int(concurrency * FeaturedBatchStream::worker_thread_ratio(batch_size)));
+    auto input = std::make_unique<TaggedStream>(
+      file_count, paths, count, sources, ddp, io, counter.get(), builders);
+    auto stream = new FeaturedBatchStream(std::move(feature), std::move(*ls_keys), concurrency,
+      {}, batch_size, true, nullptr, ddp.rank, ddp.world_size, counter.release(), io, std::move(input));
+    return reinterpret_cast<SparseBatchStream*>(stream);
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "Tagged loader: %s\n", e.what());
+    return nullptr;
+}
+
+NNUE_API bool NNUE_CDECL set_source_weights(SparseBatchStream* stream, const double* values, int n) {
+    auto input = reinterpret_cast<FeaturedBatchStream*>(stream)->input();
+    auto tagged = dynamic_cast<TaggedStream*>(input);
+    return tagged && tagged->set_weights(values, n);
+}
+
+NNUE_API void NNUE_CDECL get_source_stats(SparseBatchStream* stream, std::uint64_t* stats, int n) {
+    auto input = reinterpret_cast<FeaturedBatchStream*>(stream)->input();
+    if (auto tagged = dynamic_cast<TaggedStream*>(input))
+        tagged->source_stats(stats, n);
 }

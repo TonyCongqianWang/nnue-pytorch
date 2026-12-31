@@ -943,3 +943,55 @@ class DataLoaderBottleneckMonitor(Callback):
                 f"avg fill {fill:.1f}/{capacity}{startup} -> {verdict}",
                 flush=True,
             )
+
+
+class SourceMixLogger(Callback):
+    """Advance the sampler on optimizer steps and count only consumed training rows."""
+
+    def __init__(self, dataset):
+        self.dataset = dataset
+        self.names = dataset.mix.names
+
+    def on_train_epoch_start(self, trainer):
+        # Before the first fetch, including when restoring a checkpoint.
+        self.dataset.set_step(trainer.global_step)
+        self.counts = torch.zeros(
+            len(self.names), device=trainer.device, dtype=torch.long
+        )
+        self.stats_start = self.dataset.source_stats()
+        self.target = [0.0] * len(self.names)
+
+    def on_train_batch_end(self, trainer, batch, batch_idx, outputs):
+        ids = batch[7]
+        self.counts.scatter_add_(0, ids, torch.ones_like(ids))
+        for i, weight in enumerate(self.dataset.weights):
+            self.target[i] += weight * ids.numel()
+        self.dataset.set_step(trainer.global_step)
+
+    def on_train_epoch_end(self, trainer):
+        if dist.is_initialized():
+            dist.all_reduce(self.counts)
+        if trainer.rank:
+            return
+        counts = self.counts.tolist()
+        total = sum(counts)
+        if not total:
+            return
+        stats = self.dataset.source_stats()
+        for i, name in enumerate(self.names):
+            fill, eligible, random_rejected, pc_rejected = (
+                end - start for end, start in zip(stats[i], self.stats_start[i])
+            )
+            thinning = ""
+            if eligible:
+                thinning = (
+                    f" rank0_random_drop={100 * random_rejected / eligible:.2f}%"
+                    f" rank0_pc_drop={100 * pc_rejected / eligible:.2f}%"
+                )
+            print(
+                f"[source] epoch={trainer.current_epoch + 1} tag={name} "
+                f"rows={counts[i]}/{total} actual={100 * counts[i] / total:.4f}% "
+                f"target={100 * self.target[i] / sum(self.target):.4f}% "
+                f"rank0_builder_fill_s={fill:.3f}{thinning}",
+                flush=True,
+            )

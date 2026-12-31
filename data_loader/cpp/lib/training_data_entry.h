@@ -51,6 +51,8 @@ namespace binpack {
         std::int16_t score;
         std::uint16_t ply;
         std::int16_t result;
+        std::int16_t source_id = -1; // Assigned after filtering for tagged batches only.
+        bool has_outcome = true;
 
         [[nodiscard]] bool isValid() const
         {

@@ -83,6 +83,7 @@ class SparseBatchProvider:
         use_pinned_memory: bool = False,
         device: str | torch.device = "cpu",
         ls_keys: str = DEFAULT_LS_KEYS,
+        mix=None,
     ):
         self.feature_set = feature_set
         self.filenames = filenames
@@ -96,6 +97,8 @@ class SparseBatchProvider:
         self.use_pinned_memory = use_pinned_memory
         self.device = device
         self.ls_keys = ls_keys
+        self.mix = mix
+        self.weights = mix.weights(0) if mix else None
         # Time spent waiting for the C++ decoder workers, summed over all callers.
         self.native_fetch_s = 0.0
         self._stream = None
@@ -119,6 +122,8 @@ class SparseBatchProvider:
                     self.hll_config,
                     self.io_config,
                     ls_keys=self.ls_keys,
+                    mix=self.mix,
+                    weights=self.weights,
                 )
             return self._stream
 
@@ -141,6 +146,19 @@ class SparseBatchProvider:
             )
         finally:
             stream.destroy_sparse_batch(v)
+
+    def set_step(self, step):
+        weights = self.mix.weights(step)
+        with self._lock:
+            if weights != self.weights:
+                self.weights = weights
+                if self.started:
+                    stream.set_source_weights(self._stream, weights)
+
+    def source_stats(self):
+        if not self.started:
+            return [(0.0, 0, 0, 0)] * len(self.mix.names)
+        return stream.source_stats(self._stream, len(self.mix.names))
 
     def set_initial_hll(self, hll_bytes: bytes, total: int, preskip: int = 0) -> None:
         """Unique-position counting state to resume from; before the first batch only."""

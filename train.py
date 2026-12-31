@@ -14,6 +14,7 @@ import data_loader
 import model as M
 from config import TrainingConfig
 from data_loader.config import DataloaderDDPConfig
+from data_loader.sources import SourceMix
 from model.modules.layer_stacks import STACK_KEY_STATES, stack_count, stack_keys
 from model.modules.stack_table import (
     count_stacks,
@@ -27,6 +28,7 @@ from trainer.callbacks import (
     DataLoaderBottleneckMonitor,
     ExplicitSWA,
     SimpleLineLogger,
+    SourceMixLogger,
     TerminateOnNaN,
     TimeLimit,
     UniquePositionLogger,
@@ -57,6 +59,7 @@ def make_data_loaders(
     rank=0,
     world_size=1,
     prefetch_hook=None,
+    mix=None,
 ):
     """Training and validation DevicePrefetchers. Epoch and validation sizes are global, sharded
     across DDP ranks. Validation without its own files shares the training provider."""
@@ -66,7 +69,7 @@ def make_data_loaders(
         prefetch_device is not None and torch.device(prefetch_device).type == "cuda"
     )
 
-    def provider(filenames):
+    def provider(filenames, sources=None):
         return data_loader.SparseBatchProvider(
             feature_name,
             filenames,
@@ -78,6 +81,7 @@ def make_data_loaders(
             use_pinned_memory=use_pinned_memory,
             device=prefetch_device or "cpu",
             ls_keys=ls_keys,
+            mix=sources,
         )
 
     def prefetcher(source, num_positions, hook=None):
@@ -90,7 +94,7 @@ def make_data_loaders(
             num_threads=num_prefetch_threads,
         )
 
-    train_batches = provider(train_filenames)
+    train_batches = provider(train_filenames, mix)
     # Validation runs no backward, so only training batches need the model's prefetch work.
     train = prefetcher(train_batches, epoch_size, prefetch_hook)
     if val_size <= 0:
@@ -181,9 +185,23 @@ def main():
     args = tyro.cli(TrainingConfig)
     actual_threads, actual_workers = args.threads, args.num_workers
 
+    mix = None
+    if args.sources is not None:
+        steps = (
+            args.source_steps
+            if args.source_steps is not None
+            else args.max_epochs * args.num_batches_per_epoch
+        )
+        mix = SourceMix(args.datasets, args.sources, steps, args.dataloader_config)
+        args.datasets = tuple(mix.paths)
+    elif any("::" in path for path in args.datasets):
+        raise ValueError("Tagged inputs require --sources")
+
     for dataset in args.datasets:
         if not os.path.exists(dataset):
             raise RuntimeError(f"{dataset} does not exist")
+        if mix and (not os.path.isfile(dataset) or os.path.getsize(dataset) == 0):
+            raise ValueError(f"Expected a nonempty binpack at {dataset}")
 
     for val_dataset in args.validation_datasets:
         if not os.path.exists(val_dataset):
@@ -381,6 +399,7 @@ def main():
         rank=rank,
         world_size=world_size,
         prefetch_hook=nnue.prefetch_hook() if accelerator == "cuda" else None,
+        mix=mix,
     )
 
     optimizer_and_schedulers = nnue.configure_optimizers()
@@ -409,6 +428,8 @@ def main():
         TimeLimit(args.max_time),
         nan_callback,
     ]
+    if mix is not None:
+        trainer_callbacks.insert(0, SourceMixLogger(train.source))
     if 0 <= args.swa_start_epoch < args.max_epochs:
         swa_callback = ExplicitSWA(args.swa_start_epoch, tb_logger.log_dir)
         trainer_callbacks.append(swa_callback)

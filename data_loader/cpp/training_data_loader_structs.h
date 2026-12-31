@@ -18,6 +18,18 @@ struct DataloaderSkipConfig {
     double decided_accept;
 };
 
+// Files are grouped by source, retaining repeated paths within each group.
+struct DataloaderSource {
+    int                  file_count;
+    int                  workers;
+    int                  window;
+    double               weight;
+    double               random_reject;
+    bool                 has_outcome;
+    bool                 piece_count_filter;
+    DataloaderSkipConfig skip;
+};
+
 struct DataloaderDDPConfig {
     int rank;
     int world_size;

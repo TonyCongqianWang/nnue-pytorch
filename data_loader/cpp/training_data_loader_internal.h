@@ -46,8 +46,13 @@ struct LayerStackKeys {
 
 std::optional<LayerStackKeys> get_layer_stack_keys(std::string_view names);
 
+struct FilterCounts {
+    std::atomic<std::uint64_t> eligible{0}, random_rejected{0}, pc_rejected{0};
+};
+
 std::function<bool(const struct binpack::TrainingDataEntry&)>
-make_skip_predicate(DataloaderSkipConfig config);
+make_skip_predicate(DataloaderSkipConfig config, const DataloaderSource* source = nullptr,
+                    FilterCounts* counts = nullptr);
 
 // Keep large batch buffers resident between batches. Returning ~300 MiB to
 // the system allocator on every batch can stall the Python prefetch thread.
@@ -92,6 +97,7 @@ struct SparseBatch final {
     // White offsets [size + 1], black offsets [size + 1], white IDs, black IDs,
     // layer-stack indices [size].
     int* packed;
+    float* source_ids = nullptr;
 
 #ifdef NNUE_LOADER_STATISTICS
     std::vector<struct binpack::TrainingDataEntry> entries_copy;
@@ -130,8 +136,9 @@ struct Stream: AnyStream {
            int                                                           rank       = 0,
            int                                                           world_size = 1,
            DataloaderIOConfig                                            io_config  = {},
-           int                                                           num_consumer_threads = 4) :
-        m_stream(training_data::open_sfen_input_file_parallel(concurrency,
+           int                                                           num_consumer_threads = 4,
+           std::unique_ptr<training_data::BasicSfenInputStream> input = nullptr) :
+        m_stream(input ? std::move(input) : training_data::open_sfen_input_file_parallel(concurrency,
                                                               filenames,
                                                               cyclic,
                                                               skipPredicate,
@@ -181,10 +188,12 @@ struct FeaturedBatchStream final: Stream<SparseBatch> {
                         int                                                           rank = 0,
                         int                          world_size                            = 1,
                         nnue::UniquePositionCounter* counter         = nullptr,
-                        DataloaderIOConfig           io_config       = {});
+                        DataloaderIOConfig           io_config       = {},
+                        std::unique_ptr<training_data::BasicSfenInputStream> input = nullptr);
     ~FeaturedBatchStream() final;
 
     SparseBatch* next() override;
+    training_data::BasicSfenInputStream* input() { return m_stream.get(); }
 
    private:
     std::shared_ptr<IFeatureExtractor> m_feature_set;

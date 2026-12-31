@@ -141,10 +141,16 @@ def test_checkpoint_tells_ensemble_and_table():
     NNUE(config).load_state_dict(checkpoint["state_dict"])
 
 
-def test_bagging_mask():
+@pytest.mark.parametrize(
+    "device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"]
+)
+def test_bagging_mask(device):
     nnue = NNUE(_config())
     us, _, white, *_ = _batch(nnue, size=50_000)
     mask = bagging_mask(us, white, MEMBERS, 0.8)
+    assert torch.equal(
+        bagging_mask(us.to(device), white.to(device), MEMBERS, 0.8).cpu(), mask
+    )
     assert mask.shape == (len(us), MEMBERS)
     assert torch.allclose(mask.mean(dim=0), torch.full((MEMBERS,), 0.8), atol=0.01)
     # The members choose independently
@@ -160,6 +166,16 @@ def test_bagging_mask():
     # The side to move is part of the position
     flipped = bagging_mask(1 - us, white, MEMBERS, 0.8)
     assert abs((flipped * mask).mean() - 0.64) < 0.01
+
+
+def test_compiled_loss_does_not_compile_the_bagging(monkeypatch):
+    # Compiled for CUDA, the integer hash fails in triton
+    compiled = []
+    monkeypatch.setattr(torch, "compile", lambda f, **_: compiled.append(f) or f)
+    nnue = NNUE(_config(ls_bagging_fraction=0.8))
+    nnue.enable_compiled_loss()
+    assert compiled == [calculate_sf_loss]
+    nnue.compute_loss(_batch(nnue), 0)
 
 
 def test_members_learn_only_from_their_positions():

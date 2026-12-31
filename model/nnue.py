@@ -127,20 +127,22 @@ def bagging_mask(
     """(batch_size, members): 1 for the positions that a member learns from. A hash of the position
     and the member decides, so it is the same whenever and wherever the position is met.
 
-    Do not compile this: for CUDA, inductor narrows int64 values that fit to int32, and triton then
-    rejects the constants, which do not fit."""
+    All of it is int32 that wraps around, with constants that fit: in int64, inductor narrows some
+    values to int32 for CUDA, and triton rejects constants that do not fit."""
 
     def mix(h: Tensor) -> Tensor:
-        # The finalizer of MurmurHash3, in the low 32 bits of int64
-        h = ((h ^ (h >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
-        h = ((h ^ (h >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
-        return h ^ (h >> 16)
+        # The masks drop the copies of the sign bit that >> shifts in
+        h = (h ^ ((h >> 16) & 0xFFFF)) * 0x45D9F3B
+        h = (h ^ ((h >> 16) & 0xFFFF)) * 0x45D9F3B
+        return h ^ ((h >> 16) & 0xFFFF)
 
     # A sum does not depend on the order of the features nor on the padding (-1 -> 0)
-    features = mix(white_indices.long() + 1).sum(dim=1, keepdim=True)
-    position = mix((features + 0x9E3779B9 * (us > 0.5)) & 0xFFFFFFFF)
-    salt = torch.arange(1, members + 1, device=us.device) * 0x9E3779B1
-    return (mix((position ^ salt) & 0xFFFFFFFF) < fraction * 2**32).to(us.dtype)
+    features = mix(white_indices.int() + 1).sum(dim=1, keepdim=True, dtype=torch.int32)
+    position = mix(features + (us > 0.5).int() * 0x5BD1E995)
+    salt = torch.arange(1, members + 1, device=us.device, dtype=torch.int32)
+    # The hashes are uniform over the range of int32
+    threshold = min(int(fraction * 2**32) - 2**31, 2**31 - 1)
+    return (mix(position ^ (salt * 0x27D4EB2D)) < threshold).to(us.dtype)
 
 
 class NNUE(nn.Module):
@@ -176,6 +178,7 @@ class NNUE(nn.Module):
         # The loss runs as ~20 eager pointwise kernels per step outside the
         # compiled model; replaced by a compiled version on request.
         self._sf_loss_fn = calculate_sf_loss
+        self._bagging_mask_fn = bagging_mask
 
         self.loss_metrics = MetricCollection(
             {
@@ -190,6 +193,7 @@ class NNUE(nn.Module):
     def enable_compiled_loss(self) -> None:
         """Fuse the loss pointwise chain into compiled kernels."""
         self._sf_loss_fn = torch.compile(calculate_sf_loss)
+        self._bagging_mask_fn = torch.compile(bagging_mask)
 
     # --- setup optimizers and training hooks ---
     def configure_optimizers(self):
@@ -503,7 +507,7 @@ class NNUE(nn.Module):
         mask = None
         fraction = self.config.loss_params.ls_bagging_fraction
         if self.training and fraction < 1.0:
-            mask = bagging_mask(us, white_indices, scorenet.shape[1], fraction)
+            mask = self._bagging_mask_fn(us, white_indices, scorenet.shape[1], fraction)
 
         return self._sf_loss_fn(
             scorenet, score, outcome, self.config.loss_params, actual_lambda, mask

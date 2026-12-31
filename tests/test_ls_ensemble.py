@@ -5,6 +5,7 @@ import io
 
 import pytest
 import torch
+from torch.fx.experimental.proxy_tensor import make_fx
 
 import model as M
 from model.config import LambdaConfig, LossParams, ModelConfig, NNUEConfig
@@ -168,14 +169,27 @@ def test_bagging_mask(device):
     assert abs((flipped * mask).mean() - 0.64) < 0.01
 
 
-def test_compiled_loss_does_not_compile_the_bagging(monkeypatch):
-    # Compiled for CUDA, the integer hash fails in triton
-    compiled = []
-    monkeypatch.setattr(torch, "compile", lambda f, **_: compiled.append(f) or f)
-    nnue = NNUE(_config(ls_bagging_fraction=0.8))
-    nnue.enable_compiled_loss()
-    assert compiled == [calculate_sf_loss]
-    nnue.compute_loss(_batch(nnue), 0)
+def test_bagging_mask_is_int32():
+    """Triton rejects constants out of the range of the int32 that inductor narrows int64 to."""
+    nnue = NNUE(_config())
+    us, _, white, *_ = _batch(nnue)
+    graph = make_fx(lambda u, w: bagging_mask(u, w, MEMBERS, 0.8), tracing_mode="fake")(
+        us, white
+    ).graph
+    for node in graph.nodes:
+        value = node.meta.get("val")
+        if isinstance(value, torch.Tensor):
+            assert value.dtype != torch.int64, node.format_node()
+        for arg in node.args:
+            if isinstance(arg, int):
+                assert -(2**31) <= arg < 2**31, node.format_node()
+
+
+def test_compiled_bagging_mask_matches_eager():
+    nnue = NNUE(_config())
+    us, _, white, *_ = _batch(nnue, size=1000)
+    compiled = torch.compile(bagging_mask)(us, white, MEMBERS, 0.8)
+    assert torch.equal(compiled, bagging_mask(us, white, MEMBERS, 0.8))
 
 
 def test_members_learn_only_from_their_positions():

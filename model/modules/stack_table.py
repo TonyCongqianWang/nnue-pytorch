@@ -63,14 +63,21 @@ def fallback_table(
 def table_from_state_dict(state_dict) -> str | None:
     """The layer-stack table saved in a checkpoint, or None."""
     for k, v in state_dict.items():
-        if k.endswith("layer_stacks.stack_fallback"):
+        # The members of an ensemble all have the same table
+        if k.endswith(("layer_stacks.stack_fallback", "members.0.stack_fallback")):
             return table_to_str(v.tolist())
     return None
 
 
+def ensemble_size_from_state_dict(state_dict) -> int:
+    """The number of members of the layer-stack ensemble in a checkpoint."""
+    return max(1, sum(k.endswith(".stack_fallback") for k in state_dict))
+
+
 def use_checkpoint_stack_table(nnue_config, checkpoint: dict) -> None:
-    """Before building a model to load a checkpoint into: take the checkpoint's layer-stack table."""
+    """Before building a model to load a checkpoint into: take the checkpoint's layer-stack table and ensemble size."""
     mc = nnue_config.model_config
+    mc.ls_ensemble = ensemble_size_from_state_dict(checkpoint["state_dict"])
     if not mc.ls_remap_table:
         table = table_from_state_dict(checkpoint["state_dict"])
         if table is not None:

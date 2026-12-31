@@ -44,6 +44,17 @@ THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
 namespace binpack {
+    // What the scores and results of a file are. The loss weights and converts them accordingly
+    // (compute_target in model/nnue.py knows the same numbers).
+    enum class SourceKind : std::uint8_t
+    {
+        BT4     = 0,  // relabelled with BT4, and everything that has no other mark
+        BT6     = 1,  // relabelled with BT6
+        LTC     = 2,  // fishtest LTC games, scores in UCI centipawns
+        TB      = 3,  // tablebase positions
+        Leela96 = 5,  // like BT4, with a loss weight of its own
+    };
+
     struct TrainingDataEntry
     {
         chess::Position pos;
@@ -51,6 +62,7 @@ namespace binpack {
         std::int16_t score;
         std::uint16_t ply;
         std::int16_t result;
+        SourceKind source_kind = SourceKind::BT4;
 
         [[nodiscard]] bool isValid() const
         {
@@ -66,6 +78,14 @@ namespace binpack {
         // The win rate model returns the probability (per mille) of winning given an eval
         // and a game-ply. The model fits rather accurately the LTC fishtest statistics.
         std::tuple<double, double, double> win_rate_model() const {
+           if (source_kind == SourceKind::LTC) {
+               // UCI centipawns: 100 cp are a win rate of 50 %
+               const double x = std::clamp(double(score), -2000.0, 2000.0);
+               const double b = 21.5 * 1.5;
+               const double w = 1.0 / (1.0 + std::exp((100.0 - x) / b));
+               const double l = 1.0 / (1.0 + std::exp((100.0 + x) / b));
+               return std::make_tuple(w, l, 1.0 - w - l);
+           }
 
            // The model captures only up to 240 plies, so limit input (and rescale)
            double m = std::min(240, int(ply)) / 64.0;

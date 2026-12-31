@@ -10,6 +10,8 @@ from datetime import timedelta
 import torch
 import torch.distributed as dist
 
+from model.utils.ema import EMA_KEY
+
 
 def _tensor_to_bytes(t: torch.Tensor) -> bytes:
     """Fast uint8 tensor -> bytes conversion.
@@ -100,6 +102,147 @@ class WeightClipper(Callback):
     def on_train_epoch_end(self, trainer):
         if self.input_clipping_interval <= 0:
             trainer.model.model.clip_weights(include_input=True)
+
+
+def _named_parameters(trainer) -> dict[str, torch.nn.Parameter]:
+    """The parameters by their names in checkpoints, which know nothing of torch.compile."""
+    return {
+        name.replace("_orig_mod.", ""): p
+        for name, p in trainer.model.named_parameters()
+        if p.requires_grad
+    }
+
+
+class L2SPAnchor(Callback):
+    """Weight decay towards the weights that the run started from (L2-SP) instead of zero.
+
+    After each optimizer step the anchored weights move by lr * weight_decay of their distance to
+    the start. Must come before the callbacks that clip or average the weights."""
+
+    def __init__(self, weight_decay: float, scope: str = "full"):
+        super().__init__()
+        self.weight_decay = weight_decay
+        self.scope = scope
+        self.anchor: dict[str, torch.Tensor] | None = None
+        self._groups: list[tuple[dict, list, list]] = []
+        self._lrs: list[float] = []
+
+    def _anchored(self, name: str) -> bool:
+        # The bias tables of the layer-stack group factors are called group_factor_b and stay
+        # anchored, as in the run that introduced the anchor.
+        if "bias" in name:
+            return False
+        return self.scope == "full" or "virtual" in name or "layer_stacks" in name
+
+    @torch.no_grad()
+    def on_train_start(self, trainer):
+        params = {
+            n: p for n, p in _named_parameters(trainer).items() if self._anchored(n)
+        }
+        if self.anchor is None:
+            if trainer.global_step > 0 and trainer.rank == 0:
+                print(
+                    f"[L2SPAnchor] The checkpoint has no anchor: anchoring to the weights at "
+                    f"step {trainer.global_step}."
+                )
+            self.anchor = {n: p.detach().clone() for n, p in params.items()}
+        if self.anchor.keys() != params.keys():
+            raise ValueError(
+                "The anchor of the checkpoint is of other parameters: "
+                f"{sorted(self.anchor.keys() ^ params.keys())}"
+            )
+
+        names = {id(p): n for n, p in params.items()}
+        self._groups = []
+        for group in trainer.optimizer.param_groups:
+            held = [p for p in group["params"] if id(p) in names]
+            if held:
+                self._groups.append(
+                    (group, held, [self.anchor[names[id(p)]] for p in held])
+                )
+        if trainer.rank == 0:
+            print(
+                f"[L2SPAnchor] {len(params)} tensors with {sum(p.numel() for p in params.values()):,} "
+                f"weights anchored (scope={self.scope}, weight decay {self.weight_decay})"
+            )
+
+    def on_train_batch_start(self, trainer, batch, batch_idx):
+        # The schedulers have moved on when on_train_batch_end is called
+        self._lrs = [group["lr"] for group, _, _ in self._groups]
+
+    @torch.no_grad()
+    @torch.compiler.disable
+    def on_train_batch_end(self, trainer, batch=None, batch_idx=None, outputs=None):
+        for lr, (_, params, anchors) in zip(self._lrs, self._groups):
+            if lr > 0.0:
+                torch._foreach_lerp_(params, anchors, float(lr) * self.weight_decay)
+
+    def on_save_checkpoint(self, trainer, checkpoint):
+        if self.anchor is not None:
+            checkpoint["l2sp_anchor"] = self.anchor
+
+    def on_load_checkpoint(self, trainer, checkpoint):
+        self.anchor = checkpoint.get("l2sp_anchor")
+
+
+class WeightEMA(Callback):
+    """Exponential moving average of the weights, saved in the checkpoints next to the weights
+    (serialize.py --ema exports it).
+
+    decay is per step, but the average is updated only every `interval` steps with
+    decay**interval: over the horizons of interest this is the same, and it costs next to nothing.
+    All ranks have the same weights, so only rank 0 averages. Must come after the callbacks that
+    change the weights and before the one that saves them."""
+
+    def __init__(self, decay: float, interval: int = 8):
+        super().__init__()
+        if not 0.0 < decay < 1.0:
+            raise ValueError(f"The decay of the EMA must be in (0, 1), got {decay}")
+        if interval < 1:
+            raise ValueError(
+                f"The interval of the EMA must be positive, got {interval}"
+            )
+        self.decay = decay
+        self.interval = interval
+        self.steps = 0  # that the average covers
+        self.weights: dict[str, torch.Tensor] | None = None
+        self._params: list[torch.nn.Parameter] = []
+
+    @torch.no_grad()
+    def on_train_start(self, trainer):
+        if trainer.rank != 0:
+            return
+        params = _named_parameters(trainer)
+        if self.weights is None:
+            self.weights = {n: p.detach().clone() for n, p in params.items()}
+        if self.weights.keys() != params.keys():
+            raise ValueError(
+                "The averaged weights of the checkpoint are of other parameters: "
+                f"{sorted(self.weights.keys() ^ params.keys())}"
+            )
+        self._params = [params[n] for n in self.weights]
+
+    @torch.no_grad()
+    @torch.compiler.disable
+    def on_train_batch_end(self, trainer, batch=None, batch_idx=None, outputs=None):
+        if trainer.rank != 0:
+            return
+        self.steps += 1
+        if self.steps % self.interval == 0:
+            # At first average over about the last tenth of the steps, not to hold on to the start
+            decay = min(self.decay, self.steps / (self.steps + 10.0))
+            torch._foreach_lerp_(
+                list(self.weights.values()), self._params, 1.0 - decay**self.interval
+            )
+
+    def on_save_checkpoint(self, trainer, checkpoint):
+        if self.weights is not None:
+            checkpoint[EMA_KEY] = {"weights": self.weights, "steps": self.steps}
+
+    def on_load_checkpoint(self, trainer, checkpoint):
+        ema = checkpoint.get(EMA_KEY)
+        if ema is not None and trainer.rank == 0:
+            self.weights, self.steps = ema["weights"], ema["steps"]
 
 
 class ExplicitSWA(Callback):

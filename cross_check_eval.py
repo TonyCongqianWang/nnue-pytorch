@@ -33,6 +33,9 @@ class CrossCheckConfig:
     checkpoint: str | None = None
     """Optional checkpoint (used instead of nnue for local eval)."""
 
+    ema: bool = False
+    """Use the averaged weights of the checkpoint (the net was exported with serialize.py --ema)."""
+
     device: Literal["cuda", "mps", "cpu"] = "cuda"
     """Device for the NNUE model."""
 
@@ -93,9 +96,8 @@ def eval_model_batch(
         layer_stack_indices,
     ) = batch.contents.get_tensors(device)
 
-    evals = [
-        v.item()
-        for v in model.forward(
+    evals = (
+        model.forward(
             us,
             them,
             white_indices,
@@ -105,12 +107,17 @@ def eval_model_batch(
             fake_quantize_weights=fake_quantize,
         )
         * model.quantization.nnue2score
-    ]
-    return evals
+    )
+    # One evaluation per position and member of the layer-stack ensemble
+    return evals.flatten().tolist()
 
 
 re_nnue_eval = re.compile(
     r"NNUE evaluation\s+([-+]?\d+)\s+\(side to move, internal units\)"
+)
+# Only of nets with several sets of layer stacks: the evaluations with each of them
+re_nnue_member_evals = re.compile(
+    r"NNUE evaluation by layer-stack set((?:\s+[-+]?\d+)+)\s+\(side to move, internal units\)"
 )
 
 
@@ -278,7 +285,8 @@ def compute_correlation(cmp_evals, ref_evals, fens, title, cmp_name, ref_name):
     }
 
 
-def eval_engine_batch(engine_path, net_path, fens):
+def eval_engine_batch(engine_path, net_path, fens, members=1):
+    """The evaluations of all fens, for each of them one per member of the layer-stack ensemble."""
     if not fens:
         return []
     engine = subprocess.Popen(
@@ -294,10 +302,15 @@ def eval_engine_batch(engine_path, net_path, fens):
     parts.append("quit")
     query = "\n".join(parts)
     out = engine.communicate(input=query)[0]
-    evals = re.findall(re_nnue_eval, out)
-    if len(evals) != len(fens):
+    if members == 1:
+        evals = re.findall(re_nnue_eval, out)
+    else:
+        evals = [
+            v for line in re.findall(re_nnue_member_evals, out) for v in line.split()
+        ]
+    if len(evals) != len(fens) * members:
         raise ValueError(
-            f"number of evals returned by the engine doesn't match the number of fens. Got {len(evals)} evals and {len(fens)} fens. Output was:\n{out}"
+            f"number of evals returned by the engine doesn't match the number of fens. Got {len(evals)} evals and {len(fens)} fens for {members} set(s) of layer stacks. Output was:\n{out}"
         )
     return [int(v) for v in evals]
 
@@ -323,9 +336,10 @@ def init_random_weights(model: M.NNUEModel) -> None:
             )
             f.weight.data.uniform_(min_w * 1.2, max_w * 1.2)
             touched.add(id(f.weight))
-            if hasattr(f, "virtual_weight") and f.virtual_weight is not None:
-                f.virtual_weight.data.uniform_(min_w * 1.2, max_w * 1.2)
-                touched.add(id(f.virtual_weight))
+            for name, p in f.named_parameters():
+                if "virtual" in name:
+                    p.data.uniform_(min_w * 1.2, max_w * 1.2)
+                    touched.add(id(p))
 
         model.input.bias.data.uniform_(-1.0, 1.0)
         touched.add(id(model.input.bias))
@@ -345,9 +359,9 @@ def init_random_weights(model: M.NNUEModel) -> None:
                     touched.add(id(p))
 
         for ls in [
-            model.layer_stacks.l1,
-            model.layer_stacks.l2,
-            model.layer_stacks.output,
+            layer
+            for stacks in model.layer_stacks.members
+            for layer in (stacks.l1, stacks.l2, stacks.output)
         ]:
             if (
                 hasattr(ls, "linear")
@@ -455,7 +469,10 @@ def main():
         checkpoint = torch.load(
             cross_check_config.checkpoint, map_location="cpu", weights_only=False
         )
+        if cross_check_config.ema:
+            M.use_ema_weights(checkpoint)
         M.use_checkpoint_stack_table(nnue_config, checkpoint)
+        M.use_checkpoint_ft_layout(nnue_config, checkpoint)
         ckpt = M.NNUE(config=nnue_config)
         ckpt.load_state_dict(checkpoint["state_dict"])
         ckpt.to(cross_check_config.device)
@@ -490,6 +507,9 @@ def main():
         nnue.eval()
         # --net - returns the NNUEModel directly
         nnue_model = nnue
+        members = len(list(nnue_model.layer_stacks.members))
+        if members > 1:
+            print(f"Checking all {members} sets of layer stacks.")
 
         # Run smoke test upfront before initializing dataloader
         run_smoke_test(
@@ -516,7 +536,7 @@ def main():
         print(f"Processed {done} positions.")
         while done < cross_check_config.count:
             fens = filter_fens(next(fen_batch_provider))
-            all_fens += fens
+            all_fens += [fen for fen in fens for _ in range(members)]
 
             b = data_loader.get_sparse_batch_from_fens(
                 input_feature_name,
@@ -546,6 +566,7 @@ def main():
                 cross_check_config.engine,
                 net_path,
                 fens,
+                members,
             )
 
             done += len(fens)

@@ -13,11 +13,11 @@ class LambdaController(nn.Module):
     lambda_ = 1.0 - purely based on search scores
     """
 
-    def __init__(self):
+    def __init__(self, members: int = 1):
         super().__init__()
 
         # persistent=False ensures this is NOT saved in the standard model state_dict
-        self.register_buffer("jitter_buffer", torch.zeros(1), persistent=False)
+        self.register_buffer("jitter_buffer", torch.zeros(members), persistent=False)
 
     def forward(
         self,

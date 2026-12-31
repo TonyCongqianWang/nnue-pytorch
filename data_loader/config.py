@@ -53,6 +53,8 @@ class DataloaderSkipConfig:
     """Positions whose |score| is at least this are kept with probability `decided_accept`. 0 = disabled."""
     decided_accept: float = 0.3
     """Acceptance probability for positions at or above `decided_score`."""
+    tree_pc_filter: bool = False
+    """Search-tree samples pass a piece-count filter that gives them the piece-count mix of the accepted game positions. `tree_sample_accept` stays their overall acceptance."""
 
 
 @dataclass
@@ -136,6 +138,7 @@ class CDataloaderSkipConfig(ctypes.Structure):
         ("tree_sample_accept", ctypes.c_double),
         ("decided_score", ctypes.c_int),
         ("decided_accept", ctypes.c_double),
+        ("tree_pc_filter", ctypes.c_bool),
     ]
 
     def __init__(self, config: DataloaderSkipConfig):
@@ -163,6 +166,7 @@ class CDataloaderSkipConfig(ctypes.Structure):
             tree_sample_accept=config.tree_sample_accept,
             decided_score=config.decided_score,
             decided_accept=config.decided_accept,
+            tree_pc_filter=config.tree_pc_filter,
         )
 
 

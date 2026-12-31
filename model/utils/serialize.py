@@ -12,6 +12,7 @@ from torch import nn
 
 from ..config import ModelConfig
 from ..model import NNUEModel
+from ..modules.layer_stacks import stack_count, stack_keys
 from ..modules.stack_table import table_to_str
 
 
@@ -115,6 +116,7 @@ class NNUEWriter:
 
         fc_hash = self.fc_hash(model)
         layer_stacks = model.layer_stacks
+        layer_keys = [layer.layer_key for layer in self.fc_layers(model)]
 
         # 1. Plaintext header
         self.write_header(model, fc_hash ^ STACK_TABLE_HASH, description)
@@ -135,20 +137,19 @@ class NNUEWriter:
             layer_stacks.get_coalesced_layer_stacks()
         ):
             self.int32(fc_hash)  # FC layers hash
-            self.write_fc_layer(
-                model, l1, layer_stacks.l1.layer_key, f"bucket {bucket}"
-            )
-            self.write_fc_layer(
-                model, l2, layer_stacks.l2.layer_key, f"bucket {bucket}"
-            )
-            self.write_fc_layer(
-                model, output, layer_stacks.output.layer_key, f"bucket {bucket}"
-            )
+            for layer, key in zip((l1, l2, output), layer_keys):
+                self.write_fc_layer(model, layer, key, f"bucket {bucket}")
 
     @property
     def buf(self) -> bytearray:
         """The default exporter's in-memory buffer (kept for compatibility)."""
         return self.exporter.buf
+
+    @staticmethod
+    def fc_layers(model: NNUEModel) -> tuple:
+        """The stacked layers of the first ensemble member; all members have the same shapes."""
+        stacks = next(iter(model.layer_stacks.members))
+        return stacks.l1, stacks.l2, stacks.output
 
     @staticmethod
     def fc_hash(model: NNUEModel) -> int:
@@ -157,17 +158,12 @@ class NNUEWriter:
         prev_hash ^= model.L1 * 2
 
         # Fully connected layers
-        layers = [
-            model.layer_stacks.l1.linear,
-            model.layer_stacks.l2.linear,
-            model.layer_stacks.output.linear,
-        ]
-        for layer in layers:
+        for layer in NNUEWriter.fc_layers(model):
             layer_hash = 0xCC03DAE4
-            layer_hash += layer.out_features // model.num_ls_buckets
+            layer_hash += layer.out_features
             layer_hash ^= prev_hash >> 1
             layer_hash ^= (prev_hash << 31) & 0xFFFFFFFF
-            if layer.out_features // model.num_ls_buckets != 1:
+            if layer.out_features != 1:
                 # Clipped ReLU hash
                 layer_hash = (layer_hash + 0x538D24C7) & 0xFFFFFFFF
             prev_hash = layer_hash
@@ -269,7 +265,17 @@ class NNUEReader:
         assert sum(s == f for s, f in enumerate(remap)) == stored_count, (
             "layer-stack table count mismatch"
         )
-        config = replace(config, ls_remap_table=table_to_str(remap))
+        # An ensemble is stored as one table that repeats the stacks of its members
+        member_count = stack_count(stack_keys(config.ls_keys))
+        ensemble, rest = divmod(raw_count, member_count)
+        assert ensemble >= 1 and rest == 0, (raw_count, member_count)
+        member_remap = remap[:member_count]
+        assert remap == [
+            i * member_count + f for i in range(ensemble) for f in member_remap
+        ], "the members of the ensemble have different layer-stack tables"
+        config = replace(
+            config, ls_remap_table=table_to_str(member_remap), ls_ensemble=ensemble
+        )
 
         self.model = NNUEModel(feature_name, config)
         self.config = config
@@ -291,29 +297,16 @@ class NNUEReader:
 
         self.read_feature_transformer(self.model.input)
 
-        layers = [
-            self.model.layer_stacks.l1,
-            self.model.layer_stacks.l2,
-            self.model.layer_stacks.output,
-        ]
-        num_ls_buckets = self.model.num_ls_buckets
-        l_w_slices = [
-            torch.chunk(layer.linear.weight.data, num_ls_buckets, dim=0)
-            for layer in layers
-        ]
-        l_b_slices = [
-            torch.chunk(layer.linear.bias.data, num_ls_buckets, dim=0)
-            for layer in layers
-        ]
-
-        for b in range(num_ls_buckets):
-            self.read_int32(fc_hash)  # FC layers hash
-            for layer_idx in range(len(layers)):
-                self.read_fc_layer(
-                    l_w_slices[layer_idx][b],
-                    l_b_slices[layer_idx][b],
-                    layers[layer_idx].layer_key,
-                )
+        for stacks in ls.members:
+            for b in range(stacks.count):
+                self.read_int32(fc_hash)  # FC layers hash
+                for layer in (stacks.l1, stacks.l2, stacks.output):
+                    rows = slice(b * layer.out_features, (b + 1) * layer.out_features)
+                    self.read_fc_layer(
+                        layer.linear.weight.data[rows],
+                        layer.linear.bias.data[rows],
+                        layer.layer_key,
+                    )
 
     def read_header(self) -> int:
         self.read_int32(VERSION)  # version

@@ -16,6 +16,9 @@ using namespace chess;
 // Ply that marks search-tree samples: standalone positions without a game.
 static constexpr int TREE_SAMPLE_PLY = 9999;
 
+// decided_score for LTC files
+static constexpr int DECIDED_SCORE_LTC = 165;
+
 // ---------------------------------------------------------
 // Internal extractors and threat arrays
 // ---------------------------------------------------------
@@ -629,8 +632,10 @@ SparseBatch::~SparseBatch() {
 void SparseBatch::fill_targets(int i, const TrainingDataEntry& e) {
     is_white[i] = static_cast<float>(e.pos.sideToMove() == Color::White);
     // Search-tree samples have no result: outcome 2 makes the loss use the score alone.
-    outcome[i]  = e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f;
-    score[i]    = e.score;
+    // The tens digit tells the loss which kind of file the position is from (SourceKind).
+    outcome[i] = (e.ply == TREE_SAMPLE_PLY ? 2.0f : (e.result + 1.0f) / 2.0f)
+               + 10.0f * static_cast<float>(e.source_kind);
+    score[i] = e.score;
 }
 
 void SparseBatch::unpack_into_padding(int* dense) const {
@@ -900,7 +905,7 @@ FenBatch* FenBatchStream::next() {
 std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkipConfig config) {
     if (!config.filtered && !config.wld_filtered && config.random_fen_skipping <= 0
         && config.early_fen_skipping < 0 && config.soft_early_fen_skipping <= 0
-        && config.decided_score <= 0)
+        && config.decided_score <= 0 && !config.tree_pc_filter)
     {
         return nullptr;
     }
@@ -1025,9 +1030,80 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
             early_ply_accept_prob = std::move(early_ply_accept_prob),
             prng = rng::SplitMix64(), last_ply = -1, last_score = VALUE_NONE, alpha = 1.0,
             pc_history_all = std::array<double, 33>{}, pc_history_all_total = 0.0,
-            step_count = uint64_t(0)](const TrainingDataEntry& e) mutable {
+            step_count = uint64_t(0), pc_history_passed = std::array<double, 33>{},
+            pc_history_passed_total = 0.0, tree_pc_history = std::array<double, 33>{},
+            tree_pc_history_total = 0.0, tree_scale = 0.0,
+            tree_step_count = uint64_t(0)](const TrainingDataEntry& e) mutable {
         if (e.ply == TREE_SAMPLE_PLY)
-            return e.score == VALUE_NONE || prng() < tree_sample_skip_threshold;
+        {
+            if (e.score == VALUE_NONE)
+                return true;
+
+            if (!config.tree_pc_filter)
+                return prng() < tree_sample_skip_threshold;
+
+            // Piece Count Filter for tree samples: their own arrival history and the mix of
+            // the accepted game positions (the spline target until enough of those are seen),
+            // scaled so that tree_sample_accept of them pass.
+            const int tree_pc = e.pos.piecesBB().count();
+            if (tree_pc < 0 || tree_pc > 32)
+                return true;
+
+            tree_pc_history[tree_pc] += 1.0;
+            tree_pc_history_total += 1.0;
+            tree_step_count++;
+
+            const double tree_accept = std::clamp(config.tree_sample_accept, 0.0, 1.0);
+
+            const bool use_game_mix = pc_history_passed_total >= 10000.0;
+            auto       tree_target  = [&](int i) {
+                return use_game_mix ? pc_history_passed[i] / pc_history_passed_total
+                                    : target_pc_weights_lut[i] / target_pc_weights_total;
+            };
+
+            const bool tree_should_update =
+              (tree_step_count == 100 || tree_step_count == 500 || tree_step_count == 1000
+               || tree_step_count == 2500 || tree_step_count == 5000
+               || (tree_step_count > 5000 && tree_step_count % 10000 == 0));
+
+            if (tree_should_update)
+            {
+                // accept(pc) = min(1, scale * target share / arrival share)
+                auto accepted_share = [&](double scale) {
+                    double sum = 0.0;
+                    for (int i = 0; i < 33; ++i)
+                        sum += std::min(tree_pc_history[i],
+                                        scale * tree_pc_history_total * tree_target(i));
+                    return sum / tree_pc_history_total;
+                };
+
+                double lo = 0.0, hi = 1.0;
+                while (accepted_share(hi) < tree_accept && hi < 1e6)
+                    hi *= 2.0;
+                for (int i = 0; i < 50; ++i)
+                {
+                    const double mid = 0.5 * (lo + hi);
+                    (accepted_share(mid) < tree_accept ? lo : hi) = mid;
+                }
+                tree_scale = hi;
+
+                if (tree_step_count >= 10000)
+                {
+                    for (double& count : tree_pc_history)
+                        count *= 0.5;
+                    tree_pc_history_total *= 0.5;
+                }
+            }
+
+            double tree_accept_prob = tree_accept;
+            if (tree_scale > 0.0)
+                tree_accept_prob = tree_scale * tree_pc_history_total * tree_target(tree_pc)
+                                 / tree_pc_history[tree_pc];
+            tree_accept_prob = std::clamp(tree_accept_prob, 0.0, 1.0);
+
+            return prng() < static_cast<uint64_t>((1.0 - tree_accept_prob)
+                                                  * static_cast<double>(~0ULL));
+        }
 
         // skip when score 0 was used as placeholder
         // detected through heuristic:
@@ -1064,7 +1140,10 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
                 return true;
         }
 
-        if (config.decided_score > 0 && std::abs(e.score) >= config.decided_score
+        // Scores of LTC files are in UCI centipawns, not in the units of decided_score
+        const int decided_thresh =
+          e.source_kind == SourceKind::LTC ? DECIDED_SCORE_LTC : config.decided_score;
+        if (config.decided_score > 0 && std::abs(e.score) >= decided_thresh
             && prng() < decided_skip_threshold)
             return true;
 
@@ -1149,6 +1228,10 @@ std::function<bool(const TrainingDataEntry&)> make_skip_predicate(DataloaderSkip
         {
             return true;
         }
+
+        // The mix that the tree samples follow
+        pc_history_passed[pc] += 1.0;
+        pc_history_passed_total += 1.0;
 
         return false;
     };

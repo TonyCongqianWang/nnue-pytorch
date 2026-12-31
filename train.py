@@ -26,11 +26,13 @@ from trainer.callbacks import (
     CheckpointManager,
     DataLoaderBottleneckMonitor,
     ExplicitSWA,
+    L2SPAnchor,
     SimpleLineLogger,
     TerminateOnNaN,
     TimeLimit,
     UniquePositionLogger,
     WeightClipper,
+    WeightEMA,
 )
 from trainer.checkpoint_writer import AsyncCheckpointWriter
 from trainer.engine import SimpleTrainer, init_distributed
@@ -288,6 +290,28 @@ def main():
         # from .pt the optimizer is only created after the training is started
         nnue.max_epoch = max_epoch
         nnue.num_batches_per_epoch = args.num_batches_per_epoch
+        nnue.max_steps = max_epoch * args.num_batches_per_epoch
+        members = len(list(nnue.model.layer_stacks.members))
+        if members != args.nnue_config.model_config.ls_ensemble:
+            # Copies of one set of layer stacks would stay almost the same
+            raise ValueError(
+                f"{args.resume_from_model} has {members} sets of layer stacks, but "
+                f"--ls-ensemble is {args.nnue_config.model_config.ls_ensemble}. The members of an "
+                "ensemble must be initialized independently, at the start of the training."
+            )
+        # The resumed module keeps its own FT factorizer layout. If it differs
+        # from --ft-hier-factors, rebuild it in the requested layout (same
+        # exported weights) so that this run trains and checkpoints that layout.
+        want_hier = args.nnue_config.model_config.ft_hier_factors
+        if M.model_ft_hier_factors(nnue.model) != want_hier:
+            stats = M.convert_ft_layout(nnue, args.nnue_config)
+            if is_master_process():
+                print(
+                    f"Converted {args.resume_from_model} to ft_hier_factors={want_hier}: "
+                    f"exported weights changed by at most {stats['export_max_err']:.3g}, "
+                    f"dropped {len(stats['dropped'])} and added {len(stats['added'])} FT factor tables, "
+                    f"virtual / factorized tensors de-coalesced"
+                )
         nnue.config = args.nnue_config
         nnue.param_index = args.dataloader_config.param_index
 
@@ -396,13 +420,23 @@ def main():
         save_top_k=args.save_top_k,
         dirpath=os.path.join(tb_logger.log_dir, "checkpoints"),
     )
+    anchor = []
+    if args.nnue_config.anchor_wd > 0.0:
+        anchor.append(
+            L2SPAnchor(args.nnue_config.anchor_wd, args.nnue_config.anchor_scope)
+        )
+    ema = []
+    if args.ema_decay > 0.0:
+        ema.append(WeightEMA(args.ema_decay, args.ema_interval))
     trainer_callbacks = [
         UniquePositionLogger(
             train_dataset=train.source,
             rank=rank,
             world_size=world_size,
         ),
+        *anchor,
         WeightClipper(input_clipping_interval=args.input_clipping_interval),
+        *ema,
         checkpoint_manager,
         SimpleLineLogger(refresh_rate=refresh_rate),
         DataLoaderBottleneckMonitor(train, num_workers=actual_workers),

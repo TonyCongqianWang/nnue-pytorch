@@ -47,31 +47,64 @@ def remap_tablebase_score(
     return torch.where(is_mate, remapped_score, score)
 
 
-def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
+def _double_sigmoid(x: Tensor, offset: float, scaling: float) -> Tensor:
+    s = (x - offset) / scaling
+    sm = (-x - offset) / scaling
+    return 0.5 * (1.0 + s.sigmoid() - sm.sigmoid())
+
+
+# SourceKind of the data loader (data_loader/cpp/lib/training_data_entry.h)
+SOURCE_BT4, SOURCE_BT6, SOURCE_LTC, _SOURCE_TB, SOURCE_LEELA96 = 0, 1, 2, 3, 5
+
+
+@torch.no_grad()
+def compute_target(
+    score: Tensor, outcome: Tensor, loss_params
+) -> tuple[Tensor, Tensor, Tensor]:
+    """What the loss needs to know of a batch: the expected result that the score stands for, the
+    result of the game (2 = none) and the weight of each row. The data loader adds 10 * SourceKind
+    to the result."""
+    source = torch.floor(outcome / 10.0)
+    outcome = outcome - 10.0 * source
+    leela96 = source == SOURCE_LEELA96
+    bt6_game = (source == SOURCE_BT6) & (outcome <= 1.5)
+    row_weight = (
+        1.0
+        + (loss_params.leela96_loss_weight - 1.0) * leela96
+        + (loss_params.bt6_game_loss_weight - 1.0) * bt6_game
+    )
+
     score = remap_tablebase_score(
         score,
         base=loss_params.tb_remap_base,
         scale=loss_params.tb_remap_scale,
         decay=loss_params.tb_remap_decay,
     )
+    pf = _double_sigmoid(score, loss_params.out_offset, loss_params.out_scaling)
+    if loss_params.target_mode == "dual_pf":
+        pf_bt4 = _double_sigmoid(
+            score, loss_params.bt4_out_offset, loss_params.bt4_out_scaling
+        )
+        pf_ltc = _double_sigmoid(
+            score, loss_params.ltc_out_offset, loss_params.ltc_out_scaling
+        )
+        pf = torch.where((source == SOURCE_BT4) | leela96, pf_bt4, pf)
+        pf = torch.where(source == SOURCE_LTC, pf_ltc, pf)
 
-    # convert the network and search scores to an estimate match result
-    # based on the win_rate_model, with scalings and offsets optimized
-    q = (scorenet - loss_params.in_offset) / loss_params.in_scaling
-    qm = (-scorenet - loss_params.in_offset) / loss_params.in_scaling
-    qf = 0.5 * (1.0 + q.sigmoid() - qm.sigmoid())
+    return pf, outcome, row_weight
 
-    s = (score - loss_params.out_offset) / loss_params.out_scaling
-    sm = (-score - loss_params.out_offset) / loss_params.out_scaling
-    pf = 0.5 * (1.0 + s.sigmoid() - sm.sigmoid())
 
-    # blend that eval based score with the actual game outcome
-    # (search-tree samples, outcome > 1, have none and use the score alone)
-    t = torch.where(outcome > 1.0, pf, outcome)
+def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda, mask=None):
+    """The mean over the members of the ensemble (the columns of scorenet) of the weighted mean
+    over the positions. actual_lambda broadcasts to scorenet, so each member can have its own
+    targets. mask tells which positions each member learns from (None: all)."""
+    pf, outcome, row_weight = compute_target(score, outcome, loss_params)
 
+    qf = _double_sigmoid(scorenet, loss_params.in_offset, loss_params.in_scaling)
+
+    t = torch.where(outcome > 1.5, pf, outcome)
     pt = pf * actual_lambda + t * (1.0 - actual_lambda)
 
-    # use a MSE-like loss function
     loss = torch.pow(torch.abs(pt - qf), loss_params.pow_exp)
     if loss_params.qp_asymmetry != 0.0:
         loss = loss * ((qf > pt) * loss_params.qp_asymmetry + 1)
@@ -79,9 +112,32 @@ def calculate_sf_loss(scorenet, score, outcome, loss_params, actual_lambda):
     weights = 1 + (2.0**loss_params.w1 - 1) * torch.pow(
         (pf - 0.5) ** 2 * pf * (1 - pf), loss_params.w2
     )
-    loss = (loss * weights).sum() / weights.sum()
+    weights = weights * row_weight
+    if mask is not None:
+        weights = weights * mask
+    # The clamp only matters for a batch without any position for a member
+    total = weights.sum(dim=0).clamp(min=1e-6)
+    return ((loss * weights).sum(dim=0) / total).mean()
 
-    return loss
+
+@torch.no_grad()
+def bagging_mask(
+    us: Tensor, white_indices: Tensor, members: int, fraction: float
+) -> Tensor:
+    """(batch_size, members): 1 for the positions that a member learns from. A hash of the position
+    and the member decides, so it is the same whenever and wherever the position is met."""
+
+    def mix(h: Tensor) -> Tensor:
+        # The finalizer of MurmurHash3, in the low 32 bits of int64
+        h = ((h ^ (h >> 16)) * 0x85EBCA6B) & 0xFFFFFFFF
+        h = ((h ^ (h >> 13)) * 0xC2B2AE35) & 0xFFFFFFFF
+        return h ^ (h >> 16)
+
+    # A sum does not depend on the order of the features nor on the padding (-1 -> 0)
+    features = mix(white_indices.long() + 1).sum(dim=1, keepdim=True)
+    position = mix((features + 0x9E3779B9 * (us > 0.5)) & 0xFFFFFFFF)
+    salt = torch.arange(1, members + 1, device=us.device) * 0x9E3779B1
+    return (mix((position ^ salt) & 0xFFFFFFFF) < fraction * 2**32).to(us.dtype)
 
 
 class NNUE(nn.Module):
@@ -111,12 +167,13 @@ class NNUE(nn.Module):
         # lazy init so `resume_from_model` with config changes works correctly
         self.optimizer_wrapper = None
 
-        # Initialize the lambda controller
-        self.lambda_scheduler = LambdaController()
+        # Initialize the lambda controller. Each member of the ensemble has jitter of its own.
+        self.lambda_scheduler = LambdaController(config.model_config.ls_ensemble)
 
         # The loss runs as ~20 eager pointwise kernels per step outside the
         # compiled model; replaced by a compiled version on request.
         self._sf_loss_fn = calculate_sf_loss
+        self._bagging_mask_fn = bagging_mask
 
         self.loss_metrics = MetricCollection(
             {
@@ -131,6 +188,7 @@ class NNUE(nn.Module):
     def enable_compiled_loss(self) -> None:
         """Fuse the loss pointwise chain into compiled kernels."""
         self._sf_loss_fn = torch.compile(calculate_sf_loss)
+        self._bagging_mask_fn = torch.compile(bagging_mask)
 
     # --- setup optimizers and training hooks ---
     def configure_optimizers(self):
@@ -138,6 +196,8 @@ class NNUE(nn.Module):
         self.optimizer_wrapper = optimizer_config.get_optimizer_wrapper()
 
         LRs = [optimizer_config.lr] * 10
+        LRs[0] *= optimizer_config.ft_lr_mult
+        LRs[1] *= optimizer_config.ft_lr_mult
 
         ft_wd = optimizer_config.ft_weight_decay
         virtual_ft_wd = optimizer_config.virtual_ft_weight_decay
@@ -165,48 +225,22 @@ class NNUE(nn.Module):
                 "lr": LRs[1],
                 "weight_decay": 0.0,
             },
-            # Dense Layer Stacks
-            {
-                "params": [self.model.layer_stacks.l1.factorized_linear.weight],
-                "lr": LRs[2],
-                "weight_decay": factorized_wd,
-            },
-            {
-                "params": [self.model.layer_stacks.l1.factorized_linear.bias],
-                "lr": LRs[3],
-                "weight_decay": 0.0,
-            },
-            {
-                "params": [self.model.layer_stacks.l1.linear.weight],
-                "lr": LRs[4],
-                "weight_decay": dense_wd,
-            },
-            {
-                "params": [self.model.layer_stacks.l1.linear.bias],
-                "lr": LRs[5],
-                "weight_decay": 0.0,
-            },
-            {
-                "params": [self.model.layer_stacks.l2.linear.weight],
-                "lr": LRs[6],
-                "weight_decay": dense_wd,
-            },
-            {
-                "params": [self.model.layer_stacks.l2.linear.bias],
-                "lr": LRs[7],
-                "weight_decay": 0.0,
-            },
-            {
-                "params": [self.model.layer_stacks.output.linear.weight],
-                "lr": LRs[8],
-                "weight_decay": dense_wd,
-            },
-            {
-                "params": [self.model.layer_stacks.output.linear.bias],
-                "lr": LRs[9],
-                "weight_decay": 0.0,
-            },
         ]
+        # Dense Layer Stacks
+        for stacks in self.model.layer_stacks.members:
+            for params, lr, weight_decay in (
+                (stacks.l1.factorized_linear.weight, LRs[2], factorized_wd),
+                (stacks.l1.factorized_linear.bias, LRs[3], 0.0),
+                (stacks.l1.linear.weight, LRs[4], dense_wd),
+                (stacks.l1.linear.bias, LRs[5], 0.0),
+                (stacks.l2.linear.weight, LRs[6], dense_wd),
+                (stacks.l2.linear.bias, LRs[7], 0.0),
+                (stacks.output.linear.weight, LRs[8], dense_wd),
+                (stacks.output.linear.bias, LRs[9], 0.0),
+            ):
+                train_params.append(
+                    {"params": [params], "lr": lr, "weight_decay": weight_decay}
+                )
 
         # Layer-stack group factors (--ls-factors): weights decayed like the l1 factorizer, biases without decay.
         gfw = self.model.layer_stacks.group_factor_params(biases=False)
@@ -241,6 +275,33 @@ class NNUE(nn.Module):
                     "params": [p for p in rows if id(p) in threats],
                     "lr": LRs[0] * threat_mult,
                     "weight_decay": ft_wd,
+                }
+            )
+
+        # The tables of the hierarchical factorizers (--ft-hier-factors) overlap, so they get
+        # smaller learning rates: a row then moves about as fast as with a single table.
+        hier_mult = optimizer_config.hier_virtual_lr_mult
+        table_mults = {}
+        for f in self.model.input.features:
+            for table, _ in f.virtual_factors():
+                if table is getattr(f, "virtual_weight", None):
+                    # K32H3's global table, next to its king and block tables
+                    mult = max(0.25, 1.0 - 2.0 * hier_mult)
+                elif type(f).__name__ == "FullThreats":
+                    mult = threat_mult * hier_mult
+                else:
+                    mult = hier_mult
+                table_mults[id(table)] = mult
+        tables = [p for p in train_params[1]["params"] if id(p) in table_mults]
+        train_params[1]["params"] = [
+            p for p in train_params[1]["params"] if id(p) not in table_mults
+        ]
+        for p in tables:
+            train_params.append(
+                {
+                    "params": [p],
+                    "lr": LRs[0] * table_mults[id(p)],
+                    "weight_decay": virtual_ft_wd,
                 }
             )
 
@@ -370,10 +431,11 @@ class NNUE(nn.Module):
 
     # --- Training step implementation ---
 
-    def train_step(self, batch, current_epoch, global_step):
+    def train_step(self, batch, current_epoch, global_step, model=None):
+        """model: what to run in place of self.model, i.e. its DDP wrapper."""
         _ = current_epoch
-        loss = self.compute_loss(batch, global_step)
-        self.loss_metrics["train_loss_epoch"].update(loss)
+        loss = self.compute_loss(batch, global_step, model)
+        self.loss_metrics["train_loss_epoch"].update(loss.detach())
         return {"loss": loss, "train_loss": loss.detach()}
 
     @torch.no_grad()
@@ -397,18 +459,18 @@ class NNUE(nn.Module):
 
         return hook
 
-    def compute_loss(self, batch: tuple[Tensor, ...], current_step: int):
+    def compute_loss(self, batch: tuple[Tensor, ...], current_step: int, model=None):
         quantize = current_step >= self.config.fake_quant_warmup_steps
         (
             us,
             them,
             white_indices,
             black_indices,
-            _outcome,
-            _score,
+            outcome,
+            score,
             layer_stack_indices,
         ) = batch
-        scorenet = self.model(
+        scorenet = (self.model if model is None else model)(
             us,
             them,
             white_indices,
@@ -417,21 +479,6 @@ class NNUE(nn.Module):
             self.config.use_fake_act_quantization and quantize,
             self.config.use_fake_weight_quantization and quantize,
         )
-        return self.compute_loss_with_scorenet(scorenet, batch, current_step)
-
-    def compute_loss_with_scorenet(
-        self, scorenet: Tensor, batch: tuple[Tensor, ...], current_step: int
-    ):
-        (
-            _us,
-            _them,
-            _white_indices,
-            _black_indices,
-            outcome,
-            score,
-            *_rest,
-        ) = batch
-
         scorenet = scorenet * self.model.quantization.nnue2score
 
         actual_lambda = self.lambda_scheduler(
@@ -452,8 +499,11 @@ class NNUE(nn.Module):
 
         self.current_lambda = actual_lambda.detach()
 
-        sf_loss = self._sf_loss_fn(
-            scorenet, score, outcome, self.config.loss_params, actual_lambda
-        )
+        mask = None
+        fraction = self.config.loss_params.ls_bagging_fraction
+        if self.training and fraction < 1.0:
+            mask = self._bagging_mask_fn(us, white_indices, scorenet.shape[1], fraction)
 
-        return sf_loss
+        return self._sf_loss_fn(
+            scorenet, score, outcome, self.config.loss_params, actual_lambda, mask
+        )

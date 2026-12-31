@@ -1,4 +1,4 @@
-from collections.abc import Generator
+from collections.abc import Generator, Iterator
 
 import torch
 from torch import nn
@@ -28,6 +28,16 @@ def stack_count(keys: list[str]) -> int:
     for k in keys:
         count *= STACK_KEY_STATES[k]
     return count
+
+
+def build_layer_stacks(
+    count: int, config: LayerStacksConfig, quantization: QuantizationManager
+) -> "LayerStacks | LayerStackEnsemble":
+    if config.ls_ensemble < 1:
+        raise ValueError(f"--ls-ensemble must be positive, got {config.ls_ensemble}")
+    if config.ls_ensemble == 1:
+        return LayerStacks(count, config, quantization)
+    return LayerStackEnsemble(count, config, quantization)
 
 
 class LayerStacks(nn.Module):
@@ -82,6 +92,11 @@ class LayerStacks(nn.Module):
 
         self.register_buffer("stack_remap", stored[remap], persistent=False)
         self.register_buffer("stack_fallback", remap.clone())
+
+    @property
+    def members(self) -> Iterator["LayerStacks"]:
+        """The independent sets of layer stacks: only this one, see LayerStackEnsemble."""
+        yield self
 
     def forward(
         self,
@@ -191,3 +206,80 @@ class LayerStacks(nn.Module):
         self.l1.coalesce_weights()
         self.l2.coalesce_group_factors()
         self.output.coalesce_group_factors()
+
+
+class LayerStackEnsemble(nn.Module):
+    """Several independent LayerStacks on top of one feature transformer (--ls-ensemble).
+
+    Each member has its own initialization and factorizers, and gets the gradients of its own loss
+    only. An exported net holds the stacks of all members one after the other, as if the ensemble
+    had count * members raw stacks; the engine lets the members take turns."""
+
+    def __init__(
+        self, count: int, config: LayerStacksConfig, quantization: QuantizationManager
+    ):
+        super().__init__()
+        self.members = nn.ModuleList(
+            LayerStacks(count, config, quantization) for _ in range(config.ls_ensemble)
+        )
+        self.raw_count = sum(m.raw_count for m in self.members)
+        self.count = sum(m.count for m in self.members)
+
+    @property
+    def stack_remap(self) -> torch.Tensor:
+        """The raw -> stored table, which all members share."""
+        return self.members[0].stack_remap
+
+    @property
+    def stack_fallback(self) -> torch.Tensor:
+        """The table of the exported net: every member falls back to stacks of its own."""
+        return torch.cat(
+            [m.stack_fallback + i * m.raw_count for i, m in enumerate(self.members)]
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        ls_indices: torch.Tensor,
+        fake_quantize_acts: bool = True,
+        fake_quantize_weights: bool = True,
+    ) -> torch.Tensor:
+        """The outputs of all members, (batch_size, members). The loss is their mean: scaling the
+        gradients here lets each member train as if it were alone (same gradients, so the same
+        effect of the optimizer's epsilon), and the feature transformer see the mean."""
+        n = len(self.members)
+        x = _scale_grad(x, 1.0 / n)
+        out = torch.cat(
+            [
+                m(x, ls_indices, fake_quantize_acts, fake_quantize_weights)
+                for m in self.members
+            ],
+            dim=1,
+        )
+        return _scale_grad(out, float(n))
+
+    def group_factor_params(self, biases: bool) -> list:
+        return [p for m in self.members for p in m.group_factor_params(biases)]
+
+    @torch.no_grad()
+    def zero_virtual_weights(self) -> None:
+        for m in self.members:
+            m.zero_virtual_weights()
+
+    @torch.no_grad()
+    def get_coalesced_layer_stacks(
+        self,
+    ) -> Generator[tuple[nn.Linear, nn.Linear, nn.Linear], None, None]:
+        for m in self.members:
+            yield from m.get_coalesced_layer_stacks()
+
+    @torch.no_grad()
+    def coalesce_layer_stacks_inplace(self) -> None:
+        for m in self.members:
+            m.coalesce_layer_stacks_inplace()
+
+
+def _scale_grad(x: torch.Tensor, scale: float) -> torch.Tensor:
+    """x, bit for bit, with its gradient multiplied by scale."""
+    fixed = x.detach()
+    return fixed + (x - fixed) * scale

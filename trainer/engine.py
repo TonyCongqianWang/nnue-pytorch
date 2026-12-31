@@ -16,6 +16,8 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn.parallel import DistributedDataParallel as DDP
 
+from model.optimizers.lr_scheduler import WSDScheduler
+
 
 def init_distributed(
     backend: str | None = None,
@@ -63,13 +65,7 @@ def is_one_cycle(scheduler: Any) -> bool:
     """Return True if *scheduler* should be stepped per optimizer step."""
     if isinstance(scheduler, dict):
         scheduler = scheduler.get("scheduler", scheduler)
-    if scheduler is None:
-        return False
-    if isinstance(scheduler, torch.optim.lr_scheduler.OneCycleLR):
-        return True
-    # The project wraps OneCycleLR in SafeOneCycleLR.
-    name = scheduler.__class__.__name__
-    return "OneCycleLR" in name
+    return isinstance(scheduler, (torch.optim.lr_scheduler.OneCycleLR, WSDScheduler))
 
 
 def _unwrap_module(module: nn.Module) -> nn.Module:
@@ -197,38 +193,11 @@ class SimpleTrainer:
             logger.log_metrics(metrics, step=step)
 
     def _training_step(self, batch):
-        if self._ddp_model is not None:
-            # DDP wraps the inner NNUEModel; run its forward to get scorenet,
-            # then compute the loss on the plain NNUE object.
-            (
-                us,
-                them,
-                white_indices,
-                black_indices,
-                _outcome,
-                _score,
-                layer_stack_indices,
-            ) = batch
-            quantize = self.global_step >= self.model.config.fake_quant_warmup_steps
-            scorenet = self._ddp_model(
-                us,
-                them,
-                white_indices,
-                black_indices,
-                layer_stack_indices,
-                self.model.config.use_fake_act_quantization and quantize,
-                self.model.config.use_fake_weight_quantization and quantize,
-            )
-            loss = _unwrap_module(self.model).compute_loss_with_scorenet(
-                scorenet, batch, self.global_step
-            )
-            _unwrap_module(self.model).loss_metrics["train_loss_epoch"].update(
-                loss.detach()
-            )
-            outputs = {"loss": loss, "train_loss": loss.detach()}
-        else:
-            outputs = self.model.train_step(batch, self.current_epoch, self.global_step)
-        return outputs
+        # The loss is computed on the plain NNUE object, with the DDP wrapper of the inner
+        # NNUEModel in place of the model when several processes take part.
+        return self.model.train_step(
+            batch, self.current_epoch, self.global_step, model=self._ddp_model
+        )
 
     # ------------------------------------------------------------------
     # Checkpointing

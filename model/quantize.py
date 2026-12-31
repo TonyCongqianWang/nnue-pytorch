@@ -177,27 +177,19 @@ class QuantizationManager:
     def generate_weight_clipping_config(
         self, model: "NNUEModel"
     ) -> list[WeightClippingConfig]:
-        return [
-            {
-                "params": [model.layer_stacks.l1.linear.weight],
-                "min_weight": -self.max_hidden_weight[0],
-                "max_weight": self.max_hidden_weight[0],
-                "virtual_params": model.layer_stacks.l1.factorized_linear.weight,
-                "stacked_layer": model.layer_stacks.l1,
-            },
-            {
-                "params": [model.layer_stacks.l2.linear.weight],
-                "min_weight": -self.max_hidden_weight[1],
-                "max_weight": self.max_hidden_weight[1],
-                "stacked_layer": model.layer_stacks.l2,
-            },
-            {
-                "params": [model.layer_stacks.output.linear.weight],
-                "min_weight": -self.max_hidden_weight[2],
-                "max_weight": self.max_hidden_weight[2],
-                "stacked_layer": model.layer_stacks.output,
-            },
-        ]
+        config = []
+        for stacks in model.layer_stacks.members:
+            for i, layer in enumerate((stacks.l1, stacks.l2, stacks.output)):
+                group = {
+                    "params": [layer.linear.weight],
+                    "min_weight": -self.max_hidden_weight[i],
+                    "max_weight": self.max_hidden_weight[i],
+                    "stacked_layer": layer,
+                }
+                if layer is stacks.l1:
+                    group["virtual_params"] = layer.factorized_linear.weight
+                config.append(group)
+        return config
 
     def quantize_feature_transformer_weights(
         self,

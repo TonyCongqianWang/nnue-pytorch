@@ -38,3 +38,7 @@ class LayerStacksConfig:
     ls_remap_table: Annotated[str, tyro.conf.arg(name="ls-remap-table")] = ""
     """The layer-stack table itself, as "stack:fallback" pairs (normally filled in from --ls-remap-data, a
     checkpoint or a net)."""
+    ls_ensemble: Annotated[int, tyro.conf.arg(name="ls-ensemble")] = 1
+    """Number of independently initialized sets of layer stacks on the shared feature transformer. The engine lets them take turns during a search."""
+    ft_hier_factors: Annotated[bool, tyro.conf.arg(name="ft-hier-factors")] = False
+    """Enable hierarchical virtual factorizers on K32H3 (global+king+block), FullThreats (from+to+rel), and PP3Wide (file-invariant). Coalesced into standard weights at export."""

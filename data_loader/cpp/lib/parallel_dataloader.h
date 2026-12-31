@@ -357,7 +357,32 @@ namespace binpack
     {
         static constexpr std::size_t chunkSize = suggestedChunkSize;
         static constexpr std::size_t sharedChunkQueueCapacity = 256;
-        using FileChunk = std::vector<unsigned char>;
+        struct FileChunk
+        {
+            std::vector<unsigned char> data;
+            SourceKind source_kind = SourceKind::BT4;
+            void swap(FileChunk& other) noexcept
+            {
+                data.swap(other.data);
+                std::swap(source_kind, other.source_kind);
+            }
+            void reserve(std::size_t n) { data.reserve(n); }
+        };
+
+        // The recipes tell the kinds apart by the names of the files
+        static SourceKind inferSourceKind(const std::string& path)
+        {
+            const auto has = [&](const char* part) { return path.find(part) != std::string::npos; };
+            if (has("relabel-BT6"))
+                return SourceKind::BT6;
+            if (has("ltc-2026"))
+                return SourceKind::LTC;
+            if (has("tb5dtm") || has("tb6dtm"))
+                return SourceKind::TB;
+            if (has("leela96"))
+                return SourceKind::Leela96;
+            return SourceKind::BT4;
+        }
 
         CompressedTrainingDataEntryParallelReader(
             int concurrency,
@@ -383,6 +408,7 @@ namespace binpack
             for (const auto& path : paths)
             {
                 auto& file = m_inputFiles.emplace_back(path, om | std::ios_base::in);
+                m_fileSourceKinds.emplace_back(inferSourceKind(path));
 
                 if (!file.hasNextChunk()) [[unlikely]]
                 {
@@ -658,7 +684,8 @@ namespace binpack
                     if (readNs > kSlowReadWarnNs)
                         warnSlowRead(fileId, readNs);
 
-                    bool success = m_sharedChunkQueue.put(chunk, [this]() {
+                    FileChunk taggedChunk{std::move(chunk), m_fileSourceKinds[fileId]};
+                    bool success = m_sharedChunkQueue.put(taggedChunk, [this]() {
                         return this->m_stopFlag.load();
                     });
 
@@ -682,7 +709,7 @@ namespace binpack
 
             auto worker = [this]()
             {
-                std::vector<unsigned char> m_chunk{};
+                FileChunk m_chunk{};
                 ChunkReader m_chunkReader{};
                 // The predicate has mutable state.
                 std::function<bool(const TrainingDataEntry&)> skipPredicate = m_skipPredicate;
@@ -728,7 +755,7 @@ namespace binpack
 
                 while (!m_stopFlag.load() && !fetchNextChunkFromSharedQueue(m_chunkReader, m_chunk))
                 {
-                    const auto& e = m_chunkReader.nextRef(m_chunk);
+                    const auto& e = m_chunkReader.nextRef(m_chunk.data);
                     if (m_counter) ++preskip_count;
 
                     if (!skipPredicate || !skipPredicate(e))
@@ -883,6 +910,7 @@ namespace binpack
         int m_concurrency;
         std::atomic_int m_numRunningWorkers;
         std::vector<CompressedTrainingDataFile> m_inputFiles;
+        std::vector<SourceKind> m_fileSourceKinds;
         bool m_cyclic;
 
         static constexpr int threadBufferSize = 256 * 256 * 16;
@@ -966,9 +994,9 @@ namespace binpack
 
         thread_safe_types::ThreadLocalRegistry<LocalBuffer> m_bufferRegistry;
 
-        bool fetchNextChunkFromSharedQueue(ChunkReader& m_chunkReader, std::vector<unsigned char>& m_chunk)
+        bool fetchNextChunkFromSharedQueue(ChunkReader& m_chunkReader, FileChunk& m_chunk)
         {
-            if (!m_chunkReader.hasNext(m_chunk))
+            if (!m_chunkReader.hasNext(m_chunk.data))
             {
                 if (m_stopFlag.load())
                 {
@@ -995,7 +1023,7 @@ namespace binpack
 
                 if (success)
                 {
-                    m_chunkReader = ChunkReader{};
+                    m_chunkReader = ChunkReader{m_chunk.source_kind};
                     return false;
                 }
                 return true;

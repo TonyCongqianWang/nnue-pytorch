@@ -480,6 +480,11 @@ namespace binpack
 
     struct ChunkReader
     {
+        ChunkReader() = default;
+
+        // All entries of the chunk are marked with this kind
+        explicit ChunkReader(SourceKind sourceKind) : m_sourceKind(sourceKind) {}
+
         [[nodiscard]] bool hasNext(const std::vector<unsigned char>& chunk) const
         {
             if (m_movelistReader.has_value() && m_movelistReader->hasNext())
@@ -512,7 +517,8 @@ namespace binpack
                 return entry;
             }
 
-            const auto entry = readEntry(chunk);
+            auto entry = readEntry(chunk);
+            entry.source_kind = m_sourceKind;
 
             const std::uint16_t numPlies = readPlies(chunk);
             const auto& reader = m_movelistReader.emplace(
@@ -530,6 +536,7 @@ namespace binpack
         std::optional<PackedMoveScoreListReader> m_movelistReader;
         std::size_t m_offset = 0;
         bool m_isEnd = false;
+        SourceKind m_sourceKind = SourceKind::BT4;
 
         [[nodiscard]] TrainingDataEntry readEntry(const std::vector<unsigned char>& chunk)
         {

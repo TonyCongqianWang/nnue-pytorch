@@ -36,6 +36,9 @@ class SerializeConfig:
     ft_compression: str | None = None
     """Deprecated alias for compression."""
 
+    ema: bool = False
+    """Export the averaged weights of a .ckpt (see --ema-decay of train.py) instead of the trained ones."""
+
     histogram: bool = False
     """Print a histogram and min/max stats of the quantized values of every
     exported layer."""
@@ -122,6 +125,9 @@ def main():
             stacklevel=2,
         )
 
+    if serialize_config.ema and not args.source.endswith(".ckpt"):
+        raise ValueError("Only a .ckpt has averaged weights to export with --ema.")
+
     print(f"Converting {args.source} to {args.target}")
 
     # Treat --out-sha as targeting .nnue even if target doesn't end with .nnue
@@ -132,7 +138,10 @@ def main():
         checkpoint = torch.load(
             args.source, map_location=torch.device("cpu"), weights_only=False
         )
+        if serialize_config.ema:
+            M.use_ema_weights(checkpoint)
         M.use_checkpoint_stack_table(nnue_config, checkpoint)
+        M.use_checkpoint_ft_layout(nnue_config, checkpoint)
         nnue = M.NNUE(config=nnue_config)
         nnue.load_state_dict(checkpoint["state_dict"])
         nnue.eval()
@@ -146,6 +155,7 @@ def main():
                 config=nnue_config.model_config,
             )
             nnue_config.model_config.ls_remap_table = reader.config.ls_remap_table
+            nnue_config.model_config.ls_ensemble = reader.config.ls_ensemble
             nnue = M.NNUE(
                 config=nnue_config,
             )

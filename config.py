@@ -52,6 +52,12 @@ class TrainingConfig:
     swa_start_epoch: int = -1
     """Start epoch for swa. Negative number to disable."""
 
+    ema_decay: float = 0.0
+    """Per-step decay of an exponential moving average of the weights, which is kept in the checkpoints next to the weights for `serialize.py --ema`. It does not influence the training. 0 = off."""
+
+    ema_interval: int = 8
+    """Number of steps between two updates of the moving average."""
+
     max_time: str = "30:00:00:00"
     """The maximum time to train for. A string in the format DD:HH:MM:SS (Default 30:00:00:00)."""
 

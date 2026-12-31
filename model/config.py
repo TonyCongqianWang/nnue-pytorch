@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Annotated
+from typing import Annotated, Literal
 
 import tyro
 from tyro.conf import OmitArgPrefixes
@@ -108,6 +108,10 @@ class LossParams:
     """exponent of the power law used for the mean error"""
     qp_asymmetry: float = 0.22866886710086187
     """Adjust loss if q (prediction) > p (reference)"""
+    leela96_loss_weight: float = 1.0
+    """Loss weight of the rows from leela96 files."""
+    bt6_game_loss_weight: float = 1.0
+    """Loss weight of the BT6-labelled game rows (search-tree samples excluded)."""
     w1: float = 0.0
     """weight boost parameter 1 (default=0.0)"""
     w2: float = 0.5
@@ -118,6 +122,21 @@ class LossParams:
     """Tablebase score remapping scale value (default=20000.0)"""
     tb_remap_decay: float = 0.85
     """Tablebase score remapping decay parameter (default=0.8)"""
+    target_mode: Literal["official", "dual_pf"] = "official"
+    """How scores become expected results: 'official' uses out_offset / out_scaling for all rows, 'dual_pf' only for
+    BT6 and tablebase rows, bt4_out_* for BT4 rows and ltc_out_* for fishtest LTC rows. The names of the binpacks
+    tell the sources apart (SourceKind in the data loader)."""
+    bt4_out_offset: float = 289.1258344152218
+    """Offset for BT4 rows in dual_pf mode."""
+    bt4_out_scaling: float = 379.98724077106635
+    """Scaling for BT4 rows in dual_pf mode."""
+    ltc_out_offset: float = 0.0
+    """Offset for LTC rows, whose scores are UCI centipawns, in dual_pf mode."""
+    ltc_out_scaling: float = 170.0
+    """Scaling for LTC rows in dual_pf mode."""
+    ls_bagging_fraction: float = 1.0
+    """Share of the training positions that each member of the layer-stack ensemble (--ls-ensemble) learns from. A
+    hash of the position chooses them, so a member never sees the others, whatever the epoch, file or process."""
 
 
 @dataclass(kw_only=True)
@@ -130,6 +149,10 @@ class NNUEConfig(FeatureConfig):
     """Train without fake quantization (activations and weights) for the first N steps."""
     init_seed: int = -1
     """Seed torch right before the model is built, so the initialization is reproducible; -1 leaves it unseeded."""
+    anchor_wd: float = 0.0
+    """Weight decay towards the weights that the run started from instead of zero (L2-SP): every step moves the weights by lr * anchor_wd of the distance. 0 = off."""
+    anchor_scope: Literal["full", "partial"] = "full"
+    """What the anchor holds: 'full' = all weights, 'partial' = the layer stacks and the virtual feature weights. Never biases."""
 
     model_config: OmitArgPrefixes[ModelConfig] = field(default_factory=ModelConfig)
     loss_params: OmitArgPrefixes[LossParams] = field(default_factory=LossParams)
